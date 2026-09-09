@@ -4,9 +4,11 @@ import asyncio
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
+from mpilot.acquisition.exceptions import UpstreamServiceError
 from mpilot.acquisition.services.prowlarr import list_prowlarr_indexers, search_prowlarr
-from mpilot.acquisition.models import SearchRequest
+from mpilot.acquisition.models import SearchRequest, SearchResult
 
 
 class FakeProwlarrResponse:
@@ -173,6 +175,54 @@ def test_search_prowlarr_intersects_imdb_modes_with_requested_indexers(monkeypat
     assert RecordingAsyncClient.calls[0]["params"]["query"] == "{ImdbId:tt7587282}"
 
 
+def test_imdb_routing_keeps_native_results_when_keyword_mode_fails(monkeypatch):
+    async def fake_search_once(request, settings, *, search_type="search"):
+        if request.query == "tt29355505":
+            raise UpstreamServiceError("Prowlarr search failed with HTTP 400")
+        assert request.query == "{ImdbId:tt29355505}"
+        return [
+            SearchResult(
+                title="Example.2026.1080p.WEB-DL.H.264",
+                download_link="https://example.test/native",
+                indexer="Native Indexer",
+            )
+        ]
+
+    monkeypatch.setattr(
+        "mpilot.acquisition.services.prowlarr._search_prowlarr_once",
+        fake_search_once,
+    )
+
+    results = asyncio.run(
+        search_prowlarr(
+            SearchRequest(query="tt29355505", categories=[2040]),
+            _routed_settings(),
+        )
+    )
+
+    assert [(result.indexer, result.source_search_mode) for result in results] == [
+        ("Native Indexer", "native")
+    ]
+
+
+def test_imdb_routing_still_raises_when_every_mode_fails(monkeypatch):
+    async def fail_search_once(request, settings, *, search_type="search"):
+        raise UpstreamServiceError(f"Prowlarr mode failed for {request.query}")
+
+    monkeypatch.setattr(
+        "mpilot.acquisition.services.prowlarr._search_prowlarr_once",
+        fail_search_once,
+    )
+
+    with pytest.raises(UpstreamServiceError, match="Prowlarr mode failed"):
+        asyncio.run(
+            search_prowlarr(
+                SearchRequest(query="tt29355505", categories=[2040]),
+                _routed_settings(),
+            )
+        )
+
+
 def test_list_prowlarr_indexers_summarizes_native_and_configured_modes(monkeypatch):
     RecordingAsyncClient.calls = []
     RecordingAsyncClient.payload = [
@@ -296,6 +346,36 @@ class CategoryCompatibilityAsyncClient:
         )
 
 
+class PartialCategoryFailureAsyncClient(CategoryCompatibilityAsyncClient):
+    async def get(self, url, *, params=None, headers=None):
+        if not url.endswith("/api/v1/indexer") and params["indexerIds"] == [9]:
+            request = httpx.Request("GET", url, params=params)
+            response = httpx.Response(
+                400,
+                request=request,
+                json={"message": "Search failed due to all selected indexers being unavailable"},
+            )
+            raise httpx.HTTPStatusError(
+                "Prowlarr search failed",
+                request=request,
+                response=response,
+            )
+        return await super().get(url, params=params, headers=headers)
+
+
+class AllCategoryBranchesFailAsyncClient(CategoryCompatibilityAsyncClient):
+    async def get(self, url, *, params=None, headers=None):
+        if url.endswith("/api/v1/indexer"):
+            return await super().get(url, params=params, headers=headers)
+        request = httpx.Request("GET", url, params=params)
+        response = httpx.Response(400, request=request, json={"message": "unavailable"})
+        raise httpx.HTTPStatusError(
+            "Prowlarr search failed",
+            request=request,
+            response=response,
+        )
+
+
 def test_hd_search_routes_parent_only_indexers_and_filters_their_results(monkeypatch):
     CategoryCompatibilityAsyncClient.calls = []
     monkeypatch.setattr(
@@ -327,6 +407,49 @@ def test_hd_search_routes_parent_only_indexers_and_filters_their_results(monkeyp
         "Port.Authority.2019.1080p.WEB-DL.H.264-HD",
         "中转站.Port Authority.2019.HD1080P.X264.AAC.English.CHS.mp4",
     ]
+
+
+def test_hd_search_keeps_successful_category_branch_when_peer_fails(monkeypatch):
+    monkeypatch.setattr(
+        "mpilot.acquisition.services.prowlarr.httpx.AsyncClient",
+        PartialCategoryFailureAsyncClient,
+    )
+
+    results = asyncio.run(
+        search_prowlarr(
+            SearchRequest(
+                query="tt29355505",
+                categories=[2040],
+                indexer_ids=[1, 9],
+                result_resolution="1080p",
+            ),
+            _settings(),
+        )
+    )
+
+    assert [result.title for result in results] == [
+        "Port.Authority.2019.1080p.WEB-DL.H.264-HD"
+    ]
+
+
+def test_hd_search_still_raises_when_every_category_branch_fails(monkeypatch):
+    monkeypatch.setattr(
+        "mpilot.acquisition.services.prowlarr.httpx.AsyncClient",
+        AllCategoryBranchesFailAsyncClient,
+    )
+
+    with pytest.raises(UpstreamServiceError, match="Prowlarr search failed with HTTP 400"):
+        asyncio.run(
+            search_prowlarr(
+                SearchRequest(
+                    query="tt29355505",
+                    categories=[2040],
+                    indexer_ids=[1, 9],
+                    result_resolution="1080p",
+                ),
+                _settings(),
+            )
+        )
 
 
 class MixedMediaResultsAsyncClient:

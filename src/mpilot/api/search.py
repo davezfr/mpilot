@@ -8,6 +8,7 @@ from mpilot.acquisition.config import get_settings
 from mpilot.acquisition.exceptions import ConfigurationError, UpstreamServiceError
 from mpilot.acquisition.models import SearchRequest, SearchResult
 from mpilot.acquisition.services.prowlarr import search_prowlarr
+from mpilot.acquisition.services.telemetry import search_phase, track_search_request
 
 
 logger = logging.getLogger("mpilot.acquisition.api.search")
@@ -21,10 +22,12 @@ router = APIRouter()
     summary="Search Prowlarr",
     tags=["acquisition"],
 )
+@track_search_request("search")
 async def search(request: SearchRequest) -> list[SearchResult]:
     try:
         settings = get_settings()
-        return await search_prowlarr(request, settings)
+        with search_phase("indexer"):
+            return await search_prowlarr(request, settings)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except ConfigurationError as exc:

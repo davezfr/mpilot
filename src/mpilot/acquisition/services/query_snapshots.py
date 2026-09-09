@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from mpilot.core.json_store import LockedJsonStore
+
 from mpilot.acquisition.models import QuerySnapshot, QuerySnapshotEntry, SearchResult
 
 
@@ -66,21 +68,22 @@ class QuerySnapshotStore:
         results: list[SearchResult],
         metadata: dict[str, Any] | None = None,
     ) -> QuerySnapshot:
-        snapshot = self.read(query_id)
-        now = utc_now()
-        snapshot.status = status
-        snapshot.updated_at = now
-        snapshot.snapshots.append(
-            QuerySnapshotEntry(
-                version=len(snapshot.snapshots) + 1,
-                reason=reason,
-                created_at=now,
-                results=results,
-                metadata=metadata or {},
+        with LockedJsonStore(self._path_for(query_id))._store_lock():
+            snapshot = self.read(query_id)
+            now = utc_now()
+            snapshot.status = status
+            snapshot.updated_at = now
+            snapshot.snapshots.append(
+                QuerySnapshotEntry(
+                    version=len(snapshot.snapshots) + 1,
+                    reason=reason,
+                    created_at=now,
+                    results=results,
+                    metadata=metadata or {},
+                )
             )
-        )
-        self.write(snapshot)
-        return snapshot
+            self.write(snapshot)
+            return snapshot
 
     def read(self, query_id: str) -> QuerySnapshot:
         path = self._path_for(query_id)
@@ -144,3 +147,22 @@ def _parse_snapshot_timestamp(value: str) -> datetime:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def snapshot_result(snapshot: dict[str, Any], result_index: int, snapshot_version: int | None) -> dict[str, Any]:
+    """Require the exact displayed result set; never reinterpret an old index."""
+    if isinstance(result_index, bool) or not isinstance(result_index, int) or result_index < 1:
+        raise ValueError("result_index must be a positive integer")
+    if isinstance(snapshot_version, bool) or not isinstance(snapshot_version, int) or snapshot_version < 1:
+        raise ValueError("snapshot_version is required with result_index; refresh results and reselect")
+    entries = snapshot.get("snapshots")
+    latest = entries[-1] if isinstance(entries, list) and entries else None
+    if not isinstance(latest, dict) or latest.get("version") != snapshot_version:
+        raise ValueError("snapshot_version is stale; refresh results and reselect")
+    results = latest.get("results")
+    if not isinstance(results, list) or result_index > len(results):
+        raise ValueError("result_index is not available for query_id")
+    result = results[result_index - 1]
+    if not isinstance(result, dict):
+        raise ValueError("result_index is not available for query_id")
+    return result

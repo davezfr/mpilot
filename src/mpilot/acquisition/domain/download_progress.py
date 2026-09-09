@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Mapping
+from pathlib import PurePosixPath
 
 
 PROGRESS_BAR_WIDTH = 10
@@ -47,6 +48,14 @@ def render_download_status(status: Any) -> str:
     if eta_line:
         lines.append(eta_line)
 
+    # Show the observed destination, never a requested/unverified route. Folder
+    # names are user-owned labels; this adds no fixed-language notification copy.
+    save_path = _string_value(payload.get("save_path"))
+    if save_path and save_path.startswith("/"):
+        folder = PurePosixPath(save_path).name
+        if folder:
+            lines.append(f"📁 {' '.join(folder.splitlines())}")
+
     return "\n".join(lines)
 
 
@@ -79,6 +88,7 @@ def dynamic_progress_watch_policy() -> dict[str, Any]:
         "min_progress_delta": DYNAMIC_PROGRESS_MIN_DELTA,
         "completion_notifications_are_separate": True,
         "timeout_message": TRACKING_EXPIRED_MESSAGE,
+        "timeout_message_key": "download_tracking_expired",
     }
 
 
@@ -111,6 +121,7 @@ def _status_payload(status: Any) -> Mapping[str, Any]:
         "download_speed": getattr(status, "download_speed", None),
         "eta": getattr(status, "eta", None),
         "hash": getattr(status, "hash", None),
+        "save_path": getattr(status, "save_path", None),
     }
 
 
@@ -174,13 +185,13 @@ def _size_line(*, size: int | None, progress: float) -> str | None:
 def _rate_line(speed: int | None) -> str | None:
     if speed is None or speed <= 0:
         return None
-    return f"⚡ Speed: {_format_size(speed)}/s"
+    return f"⚡ {_format_size(speed)}/s"
 
 
 def _eta_line(eta: int | None) -> str | None:
     if eta is None or eta <= 0 or eta >= 8_640_000:
         return None
-    return f"⏱️ ETA: {_format_duration(eta)}"
+    return f"⏱️ {_format_duration(eta)}"
 
 
 def _format_duration(seconds: int) -> str:

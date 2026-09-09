@@ -75,17 +75,33 @@ def _result(
     )
 
 
-def _create_snapshot(tmp_path, *, query_id="query-complementary", owner=None, status="imdb_empty"):
+def _create_snapshot(
+    tmp_path,
+    *,
+    query_id="query-complementary",
+    owner=None,
+    status="imdb_empty",
+    complete_metadata=False,
+):
+    request = {
+        "input": "tt7587282",
+        "requester_id": owner,
+        "query": "tt7587282",
+        "imdb_id": "tt7587282",
+        "media_type": "movie",
+        "categories": [2040, 5040],
+    }
+    if complete_metadata:
+        request.update(
+            {
+                "canonical_title": "Port Authority",
+                "canonical_year": 2019,
+                "title_aliases": [],
+            }
+        )
     QuerySnapshotStore(str(tmp_path)).create(
         query_id=query_id,
-        request={
-            "input": "tt7587282",
-            "requester_id": owner,
-            "query": "tt7587282",
-            "imdb_id": "tt7587282",
-            "media_type": "movie",
-            "categories": [2040, 5040],
-        },
+        request=request,
         status=status,
         reason="imdb_no_results" if status == "imdb_empty" else "imdb_results_ready",
         results=[],
@@ -314,13 +330,37 @@ def test_complementary_endpoint_uses_only_configured_indexers_and_never_download
         "1. Port.Authority.2019.1080p.WEB-DL.H.264\n"
         "   WEB-DL · H.264 · 🧲 10 · 💾 3.1GB · Complementary Source"
     )
-    assert payload["choice_buttons"] == [{"index": 1, "text": "1", "value": "1"}]
+    assert payload["choice_buttons"] == [{"index": 1, "text": "1", "value": "1", "query_id": payload["query_id"], "snapshot_version": payload["snapshot_version"]}]
     assert "Port.Authority.2019.1080p.WEB-DL.H.264" in payload["choice_rich_message"]["html"]
     assert "Complementary Source" in payload["choice_rich_message"]["html"]
     snapshot = QuerySnapshotStore(str(tmp_path)).read("query-complementary")
     assert snapshot.status == "complementary_ready"
     assert snapshot.snapshots[-1].metadata["trigger"] == "automatic_empty"
     assert snapshot.snapshots[-1].metadata["indexer_ids"] == [8, 9]
+
+
+def test_complementary_endpoint_reuses_complete_snapshot_metadata(monkeypatch, tmp_path):
+    _create_snapshot(tmp_path, complete_metadata=True)
+
+    async def unexpected_metadata(imdb_id, settings):
+        raise UpstreamServiceError("Wikidata is unreachable")
+
+    async def search(request, settings):
+        assert request.query == "Port Authority 2019"
+        return [_result("Port.Authority.2019.1080p.WEB-DL.H.264", "https://example.test/valid")]
+
+    monkeypatch.setattr("mpilot.api.complementary_search.get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr("mpilot.api.complementary_search.resolve_imdb_metadata", unexpected_metadata)
+    monkeypatch.setattr("mpilot.api.complementary_search.search_prowlarr", search)
+
+    response = TestClient(app).post("/queries/query-complementary/complementary-search")
+    payload = response.json()
+
+    assert response.status_code == 200
+    assert payload["query_used"] == "Port Authority 2019"
+    assert payload["snapshot_status"] == "complementary_ready"
+    snapshot = QuerySnapshotStore(str(tmp_path)).read("query-complementary")
+    assert snapshot.snapshots[-1].metadata["metadata_source"] == "snapshot"
 
 
 def test_user_requested_complementary_search_explains_that_results_may_repeat(monkeypatch, tmp_path):
@@ -480,3 +520,53 @@ def test_acquisition_client_posts_complementary_endpoint_without_query_body():
     assert requests[0].method == "POST"
     assert requests[0].url.path == "/queries/query-123/complementary-search"
     assert requests[0].content == b""
+
+
+def test_empty_movie_monitor_round_trip_through_api_and_daemon(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+    from mpilot.daemon import run_daemon_once
+    from mpilot.mcp.resource_monitor import ResourceAvailabilityNotifier, register_movie_watch
+    from mpilot.mcp.resource_watch_store import ResourceWatchStore, WEEK_SECONDS
+
+    settings = _settings(tmp_path / "queries")
+    for module in ("handle", "complementary_search", "query_snapshots"):
+        monkeypatch.setattr(f"mpilot.api.{module}.get_settings", lambda: settings)
+    async def metadata(imdb_id, settings):
+        return {"imdb_id": imdb_id, "canonical_title": "Port Authority", "year": 2019,
+                "media_type": "movie", "title_aliases": [], "metadata_source": "test"}
+    async def empty(request, settings):
+        return []
+    monkeypatch.setattr("mpilot.api.complementary_search.resolve_imdb_metadata", metadata)
+    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", empty)
+    monkeypatch.setattr("mpilot.api.complementary_search.search_prowlarr", empty)
+    monkeypatch.setenv("MPILOT_ACQUISITION_REQUESTER_API_KEYS", json.dumps({"telegram:123": "test-key"}))
+    monkeypatch.setattr("mpilot.mcp.resource_watch_store.time.time", lambda: 1000.0)
+    store = ResourceWatchStore(tmp_path / "watches.json")
+    client = AcquisitionApiClient("http://testserver", api_key="test-key", requester_id="telegram:123",
+                                  transport=httpx.ASGITransport(app=app))
+    sent = AsyncMock()
+    notifier = ResourceAvailabilityNotifier(store=store, client=client, send_message=sent)
+
+    async def register():
+        primary = await client.handle("tt7587282", user_id="telegram:123", mode="manual")
+        assert primary["action"] == "complementary_search"
+        complementary = await client.complementary_search(primary["query_id"])
+        assert complementary["snapshot_status"] == "complementary_empty"
+        return await register_movie_watch(client, store, query_id=primary["query_id"],
+                                          requester_id="telegram:123", confirmed=True)
+    assert asyncio.run(register())["status"] == "success"
+    asyncio.run(notifier.poll_once())
+    sent.assert_not_called()
+
+    async def found(request, settings):
+        return [_result("Port.Authority.2019.1080p.WEB-DL.H.264", "https://example.test/release")]
+    monkeypatch.setattr("mpilot.api.complementary_search.search_prowlarr", found)
+    monkeypatch.setattr("mpilot.mcp.resource_watch_store.time.time", lambda: 1000.0 + WEEK_SECONDS)
+    downloads = SimpleNamespace(poll_once=AsyncMock())
+    summary = asyncio.run(run_daemon_once(acquisition_notifier=downloads, resource_notifier=notifier,
+                          run_subtitle_notifications_step=False, run_runtime_dispatch=False))
+    assert summary["status"] == "ok"
+    assert summary["steps"][1]["result"]["notified"] == 1
+    sent.assert_awaited_once()
+    assert sent.call_args.args[0] == "telegram:123"
+    assert not store.list_for("telegram:123")

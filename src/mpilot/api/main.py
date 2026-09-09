@@ -16,18 +16,23 @@ from fastapi_mcp import FastApiMCP
 from starlette.responses import JSONResponse
 
 from mpilot.api.download import router as download_router
+from mpilot.api.movie_library import router as movie_library_router
+from mpilot.api.movie_library_controls import router as movie_library_controls_router
 from mpilot.api.complementary_search import router as complementary_search_router
 from mpilot.api.downloads_list import router as downloads_list_router
 from mpilot.api.handle import get_categories, router as handle_router
 from mpilot.api.prowlarr import router as prowlarr_router
 from mpilot.api.query_snapshots import router as query_snapshots_router
 from mpilot.api.search import router as search_router
+from mpilot.api.tv_confirmation import router as tv_confirmation_router
+from mpilot.api.tv_season_search import router as tv_season_search_router
 from mpilot.api.auth import ApiAuthConfigurationError, authenticate_api_key, requester_api_keys
 from mpilot.acquisition.config import Settings, get_settings
 from mpilot.acquisition.domain.quality import calculate_score
 from mpilot.acquisition.domain.search_results import build_prowlarr_search_params, normalize_search_results
 from mpilot.acquisition.env import env_first as acquisition_env_first
 from mpilot.acquisition.exceptions import ConfigurationError, UpstreamServiceError
+from mpilot.acquisition.http import http_client_pool_lifespan
 from mpilot.acquisition.models import (
     DownloadRequest,
     DownloadResponse,
@@ -42,10 +47,12 @@ from mpilot.acquisition.models import (
     RenderedDownloadsStatusResponse,
     SearchRequest,
     SearchResult,
+    TvSeasonSearchRequest,
     TorrentStatus,
     normalize_download_link,
 )
 from mpilot.acquisition.services.prowlarr import check_prowlarr_health, list_prowlarr_indexers, search_prowlarr
+from mpilot.acquisition.services.plex_renames import process_pending_plex_renames
 from mpilot.acquisition.services.qbittorrent import (
     add_download_to_qbittorrent,
     check_qbittorrent_health,
@@ -65,15 +72,19 @@ logging.basicConfig(
 logger = logging.getLogger("mpilot.acquisition.api")
 
 _cleanup_task: asyncio.Task | None = None
+_plex_naming_task: asyncio.Task | None = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    await start_cleanup_task()
-    try:
-        yield
-    finally:
-        await stop_cleanup_task()
+    async with http_client_pool_lifespan():
+        await start_cleanup_task()
+        await start_plex_naming_task()
+        try:
+            yield
+        finally:
+            await stop_plex_naming_task()
+            await stop_cleanup_task()
 
 
 app = FastAPI(title="MPilot Acquisition API", lifespan=lifespan)
@@ -140,6 +151,52 @@ async def stop_cleanup_task() -> None:
     _cleanup_task = None
 
 
+async def start_plex_naming_task() -> None:
+    global _plex_naming_task
+    try:
+        settings = get_settings()
+    except ConfigurationError as exc:
+        logger.warning("Plex naming task not started because configuration is incomplete: %s", exc)
+        return
+
+    if not getattr(settings, "plex_naming_enabled", True):
+        return
+    if _plex_naming_task is None or _plex_naming_task.done():
+        _plex_naming_task = asyncio.create_task(_plex_naming_loop(settings))
+
+
+async def stop_plex_naming_task() -> None:
+    global _plex_naming_task
+    if _plex_naming_task is None:
+        return
+    _plex_naming_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await _plex_naming_task
+    _plex_naming_task = None
+
+
+async def _plex_naming_loop(
+    settings: Settings,
+    *,
+    process_func: Callable[[Settings], Awaitable[dict]] = process_pending_plex_renames,
+    sleep_func: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    interval = max(float(getattr(settings, "plex_naming_interval_seconds", 15)), 5.0)
+    while True:
+        try:
+            summary = await process_func(settings)
+            renamed_count = int(summary.get("renamed_count", 0))
+            if renamed_count:
+                logger.info("Applied Plex-friendly naming to %s torrent(s)", renamed_count)
+        except asyncio.CancelledError:
+            raise
+        except UpstreamServiceError as exc:
+            logger.warning("Plex naming pass failed: %s", exc)
+        except Exception:
+            logger.exception("Plex naming pass failed unexpectedly")
+        await sleep_func(interval)
+
+
 async def _cleanup_completed_downloads_loop(
     settings: Settings,
     *,
@@ -186,11 +243,15 @@ async def _prune_query_snapshots(settings: Settings) -> dict:
 
 app.include_router(search_router)
 app.include_router(download_router)
+app.include_router(movie_library_router)
+app.include_router(movie_library_controls_router)
 app.include_router(downloads_list_router)
 app.include_router(handle_router)
 app.include_router(prowlarr_router)
 app.include_router(query_snapshots_router)
 app.include_router(complementary_search_router)
+app.include_router(tv_confirmation_router)
+app.include_router(tv_season_search_router)
 
 
 @app.get(
@@ -236,6 +297,7 @@ async def health(deep: bool = False):
 
 ACQUISITION_MCP_OPERATIONS = [
     "acquisition_complementary_search",
+    "acquisition_confirm_tv",
     "acquisition_delete_download",
     "acquisition_download",
     "acquisition_get_download_status",
@@ -249,6 +311,7 @@ ACQUISITION_MCP_OPERATIONS = [
     "acquisition_render_downloads_status",
     "acquisition_resume_download",
     "acquisition_search",
+    "acquisition_search_tv_season",
 ]
 
 
@@ -278,6 +341,7 @@ __all__ = [
     "SearchResult",
     "Settings",
     "TorrentStatus",
+    "TvSeasonSearchRequest",
     "UpstreamServiceError",
     "add_download_to_qbittorrent",
     "app",

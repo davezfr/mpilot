@@ -3,13 +3,16 @@ from __future__ import annotations
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
+from mpilot.core.agent_language import AGENT_LANGUAGE_INSTRUCTIONS
+
 from . import cli as cli_module
 from .provider_policy import LowConfidenceSubtitleCandidatesError
 
 
 SERVER_NAME = "mpilot-subtitles"
 SERVER_INSTRUCTIONS = (
-    "Resolve Plex media by ID or title, plan subtitle availability, create and "
+    AGENT_LANGUAGE_INSTRUCTIONS
+    + " Resolve Plex media by ID or title, plan subtitle availability, create and "
     "run persistent subtitle translation jobs, and write Plex-compatible "
     "sidecar subtitles. "
     "Use qBitlarr or another download tool for media acquisition; use this "
@@ -28,13 +31,13 @@ def run_cli_summary(argv: Sequence[str]) -> Dict[str, Any]:
     try:
         parser = cli_module.build_parser()
         args = parser.parse_args(list(argv))
-        return cli_module.summary_from_args(args)
+        return _strip_fixed_language_fallbacks(cli_module.summary_from_args(args))
     except LowConfidenceSubtitleCandidatesError as error:
-        return {
+        return _strip_fixed_language_fallbacks({
             "status": "needs_confirmation",
             "proposal": error.to_dict(),
             **cli_module.cli_error_summary(error, command),
-        }
+        })
     except SystemExit as error:
         return {
             "status": "error",
@@ -50,6 +53,21 @@ def run_cli_summary(argv: Sequence[str]) -> Dict[str, Any]:
             "status": "error",
             **cli_module.cli_error_summary(error, command),
         }
+
+
+def _strip_fixed_language_fallbacks(value: Any) -> Any:
+    """Keep semantic keys for agents while leaving CLI compatibility output unchanged."""
+    if isinstance(value, list):
+        return [_strip_fixed_language_fallbacks(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    has_semantic_key = isinstance(value.get("message_key"), str) and bool(value["message_key"].strip())
+    has_stage_key = isinstance(value.get("stage"), str) and bool(value["stage"].strip())
+    return {
+        key: _strip_fixed_language_fallbacks(item)
+        for key, item in value.items()
+        if not (key == "message" and (has_semantic_key or has_stage_key))
+    }
 
 
 def plex_search(
@@ -201,6 +219,8 @@ def job_start(
     Connection settings, credentials, job stores, and Runtime mirror paths are
     fixed by the MCP server process. Operator-level overrides remain available
     through the CLI and the private Runtime dispatcher adapter.
+    For chat workflows, set notification_language from the current conversation
+    language rather than from the subtitle target language.
     """
     return _job_start_with_overrides(
         job_id,

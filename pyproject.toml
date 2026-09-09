@@ -66,5 +66,5 @@ include = [
 exclude = ["tests*", "docs*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/acquisition", "tests/subtitles", "tests/core"]
+testpaths = ["tests"]
 pythonpath = ["src", "."]

@@ -54,6 +54,18 @@ class SearchRequest(BaseModel):
             "and filters explicitly conflicting result categories locally."
         ),
     )
+    season: int | None = Field(
+        default=None,
+        ge=1,
+        le=99,
+        description="Optional structured TV season number sent to native TV searches.",
+    )
+    episode: int | None = Field(
+        default=None,
+        ge=1,
+        le=999,
+        description="Optional structured TV episode number sent to native TV searches.",
+    )
     result_resolution: str | None = Field(
         default=None,
         description=(
@@ -105,10 +117,21 @@ class SearchResult(BaseModel):
         default=None,
         description="Machine-readable reason for the local result admission decision.",
     )
+    content_scope: Literal["season_pack", "episode"] | None = Field(
+        default=None,
+        description="Validated TV release scope when the result belongs to a selected season.",
+    )
+    season: int | None = Field(default=None, description="Validated TV season number for this result.")
+    episodes: list[int] | None = Field(
+        default=None,
+        description="Validated episode numbers covered by an episode result.",
+    )
 
 
 class DownloadRequest(BaseModel):
-    download_link: str
+    snapshot_version: int | None = Field(default=None, ge=1, strict=True)
+    result_index: int | None = Field(default=None, ge=1, strict=True)
+    download_link: str | None = None
     save_path: str | None = Field(default=None, description="Optional qBittorrent save path override")
     query_id: str | None = Field(
         default=None,
@@ -121,8 +144,8 @@ class DownloadRequest(BaseModel):
 
     @field_validator("download_link")
     @classmethod
-    def validate_download_link(cls, value: str) -> str:
-        return normalize_download_link(value)
+    def validate_download_link(cls, value: str | None) -> str | None:
+        return normalize_download_link(value) if value is not None else None
 
     @field_validator("save_path")
     @classmethod
@@ -150,6 +173,7 @@ class TorrentStatus(BaseModel):
     download_speed: int | None = None
     eta: int | None = None
     content_path: str | None = None
+    save_path: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class DynamicProgressWatchPolicy(BaseModel):
@@ -159,6 +183,13 @@ class DynamicProgressWatchPolicy(BaseModel):
     min_progress_delta: float
     completion_notifications_are_separate: bool
     timeout_message: str
+    timeout_message_key: str = Field(
+        default="download_tracking_expired",
+        description=(
+            "Language-independent meaning of timeout_message. Agent hosts should render this key "
+            "in the current conversation language; timeout_message is a compatibility fallback."
+        ),
+    )
 
 
 class DownloadControlButton(BaseModel):
@@ -168,12 +199,21 @@ class DownloadControlButton(BaseModel):
 
 class RenderedDownloadsStatusResponse(BaseModel):
     message: str
+    message_key: str = Field(
+        description=(
+            "Language-independent meaning of message. Agent hosts should render prose in the current "
+            "conversation language while preserving the supplied status-card data."
+        ),
+    )
+    message_params: dict[str, str] = Field(default_factory=dict)
     watch_policy: DynamicProgressWatchPolicy
     downloads: list[TorrentStatus]
 
 
 class RenderedDownloadStatusResponse(BaseModel):
     message: str
+    message_key: str = Field(default="download_status", description="Language-independent status-card meaning")
+    message_params: dict[str, str] = Field(default_factory=dict)
     watch_policy: DynamicProgressWatchPolicy
     download: TorrentStatus
     buttons: list[DownloadControlButton] = Field(default_factory=list)
@@ -185,9 +225,29 @@ class DownloadControlResponse(BaseModel):
     download: TorrentStatus
 
 
+class LibraryRoute(BaseModel):
+    can_change: bool = False
+    requested_path: str | None = None
+    actual_path: str | None = None
+    library_id: Literal["movie", "movie_4k", "french", "lgbt", "review"]
+    status: Literal["classified", "review_required", "requested", "existing_unchanged", "matched", "existing_elsewhere"]
+    reason: str
+
+
+class MovieDownloadContinuation(BaseModel):
+    result_index: int = Field(ge=1)
+    snapshot_version: int = Field(ge=1)
+
+
 class DownloadResponse(BaseModel):
+    action: Literal["download_queued", "classify_movie"] = "download_queued"
+    query_id: str | None = None
+    continuation: MovieDownloadContinuation | None = None
+    library_route: LibraryRoute | None = None
     status: Literal["success"] = "success"
     message: str = "Download queued"
+    message_key: str = Field(default="download_queued", description="Language-independent queued-download meaning")
+    message_params: dict[str, str] = Field(default_factory=dict)
     imdb_id: str | None = Field(default=None, description="Canonical IMDb ID when known from query context")
     media_type: Literal["movie", "tv"] | None = Field(default=None, description="Inferred media type when known")
     download_status: TorrentStatus | None = None
@@ -215,7 +275,9 @@ IndexerImdbSearchMode = Literal["native", "keyword", "disabled", "unconfigured",
 
 
 class HandleRequest(BaseModel):
-    user_message: str = Field(description="Natural-language title, IMDb ID, IMDb URL, or search phrase")
+    user_message: str = Field(
+        description="Natural-language title, IMDb ID/URL, public Plex share/watch URL, or search phrase"
+    )
     user_id: str | None = Field(default=None, description="Optional caller/user identifier")
     save_path: str | None = Field(default=None, description="Optional qBittorrent save path override")
     mode: HandleMode | None = Field(
@@ -275,6 +337,19 @@ class ManualSearchResult(BaseModel):
             "the same film; for keyword searches it keeps the full release title."
         ),
     )
+    content_scope: Literal["season_pack", "episode"] | None = None
+    season: int | None = None
+    episodes: list[int] | None = None
+
+
+class TvSeasonSearchRequest(BaseModel):
+    season: int = Field(ge=1, le=99, description="One-based TV season number selected by the user.")
+    episode: int | None = Field(
+        default=None,
+        ge=1,
+        le=999,
+        description="Optional one-based episode number for a direct SxxEyy search.",
+    )
 
 
 class MovieCandidate(BaseModel):
@@ -295,6 +370,8 @@ class MovieCandidate(BaseModel):
 
 
 class ChoiceButton(BaseModel):
+    query_id: str | None = None
+    snapshot_version: int | None = None
     index: int = Field(description="One-based choice index that maps to a result or candidate index")
     text: str = Field(description="Short button label for chat UIs, usually the numeric choice")
     value: str = Field(description="Opaque value to send back when this choice is selected")
@@ -324,11 +401,24 @@ class ChoiceRichMessage(BaseModel):
 
 
 class HandleResponse(BaseModel):
+    continuation: MovieDownloadContinuation | None = None
+    library_route: LibraryRoute | None = None
+    snapshot_version: int | None = Field(default=None, ge=1)
     status: Literal["success", "not_found"]
-    action: Literal["auto_download", "show_results", "confirm", "choose_title", "needs_imdb", "complementary_search"]
+    action: Literal[
+        "classify_movie",
+        "auto_download",
+        "show_results",
+        "confirm",
+        "choose_title",
+        "confirm_tv",
+        "choose_season",
+        "confirm_episode_bundle",
+        "needs_imdb",
+        "complementary_search",
+    ]
     message: str
-    message_key: str | None = Field(
-        default=None,
+    message_key: str = Field(
         description=(
             "Language-independent semantic message identifier. Agent hosts should localize this key "
             "using message_params and the current conversation language; message is an English fallback."
@@ -338,7 +428,7 @@ class HandleResponse(BaseModel):
         default_factory=dict,
         description="Interpolation values for message_key, such as query_used.",
     )
-    search_strategy: Literal["imdb", "complementary"] | None = Field(
+    search_strategy: Literal["imdb", "complementary", "tv_season"] | None = Field(
         default=None,
         description="Search identity strategy used for these release results.",
     )
@@ -351,6 +441,34 @@ class HandleResponse(BaseModel):
         description=(
             "True only when every displayed result passed MPilot's local IMDb identity gate. "
             "False for complementary title/year candidates."
+        ),
+    )
+    content_scope: Literal["series", "season_pack", "episode", "episode_bundle"] | None = Field(
+        default=None,
+        description="TV workflow stage represented by the response.",
+    )
+    season: int | None = Field(default=None, description="Selected TV season when applicable.")
+    episodes: list[int] | None = Field(
+        default=None,
+        description="Episode numbers represented by an episode-bundle fallback.",
+    )
+    imdb_seasons: list[int] | None = Field(
+        default=None,
+        description="Positive season numbers currently listed by IMDb for the confirmed series.",
+    )
+    season_count: int | None = Field(
+        default=None,
+        description="Count of positive season numbers currently listed by IMDb.",
+    )
+    season_metadata_source: Literal["imdb"] | None = Field(
+        default=None,
+        description="Metadata source for imdb_seasons and season_count.",
+    )
+    latest_season_may_be_ongoing_or_upcoming: bool | None = Field(
+        default=None,
+        description=(
+            "True when callers must avoid presenting IMDb's highest listed season as completed; "
+            "it may still be airing or may only be announced."
         ),
     )
     choices_table: str | None = Field(
@@ -394,6 +512,14 @@ class HandleResponse(BaseModel):
     snapshot_status: str | None = None
     imdb_id: str | None = Field(default=None, description="Canonical IMDb ID when the request resolved to one")
     media_type: Literal["movie", "tv"] | None = Field(default=None, description="Inferred media type when known")
+    media_title: str | None = Field(
+        default=None,
+        description="Canonical movie or TV title for choice-card context.",
+    )
+    media_year: int | None = Field(
+        default=None,
+        description="Movie release year or TV premiere year for choice-card context.",
+    )
     title: str | None = None
     quality: str | None = None
     download_status: TorrentStatus | None = None

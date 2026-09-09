@@ -21,6 +21,7 @@ from mpilot.api.main import (
 )
 from mpilot.acquisition.exceptions import ConfigurationError
 from mpilot.acquisition.models import SearchResult, TorrentStatus
+from mpilot.acquisition.services.qbittorrent import _TorrentPeerLinkRedirect
 from mpilot.acquisition.services.query_snapshots import QuerySnapshotStore
 
 
@@ -44,6 +45,12 @@ def test_settings_defaults_public_save_paths(monkeypatch):
     monkeypatch.delenv("QBITLARR_EXTRA_SAVE_PATHS", raising=False)
     monkeypatch.delenv("QBITLARR_MANUAL_RESULT_LIMIT", raising=False)
     monkeypatch.delenv("QBITLARR_CHOICE_STYLE", raising=False)
+    monkeypatch.delenv("QBITLARR_PLEX_NAMING_ENABLED", raising=False)
+    monkeypatch.delenv("QBITLARR_PLEX_NAMING_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("QBITLARR_PLEX_RENAME_STORE_PATH", raising=False)
+    monkeypatch.delenv("MPILOT_ACQUISITION_PLEX_NAMING_ENABLED", raising=False)
+    monkeypatch.delenv("MPILOT_ACQUISITION_PLEX_NAMING_INTERVAL_SECONDS", raising=False)
+    monkeypatch.delenv("MPILOT_ACQUISITION_PLEX_RENAME_STORE_PATH", raising=False)
 
     settings = Settings.from_env()
 
@@ -53,6 +60,9 @@ def test_settings_defaults_public_save_paths(monkeypatch):
     assert settings.qbitlarr_extra_save_paths is None
     assert settings.manual_result_limit == 4
     assert settings.choice_style == "hermes-default"
+    assert settings.plex_naming_enabled is True
+    assert settings.plex_naming_interval_seconds == 15
+    assert settings.plex_rename_store_path == "data/plex-renames.json"
 
 
 def test_settings_accepts_custom_save_paths(monkeypatch):
@@ -243,15 +253,49 @@ def test_app_lifespan_starts_and_stops_cleanup_task(monkeypatch):
         events.append("startup")
 
     async def fake_stop_cleanup_task():
-        events.append("shutdown")
+        events.append("cleanup_shutdown")
+
+    async def fake_start_plex_naming_task():
+        events.append("plex_startup")
+
+    async def fake_stop_plex_naming_task():
+        events.append("plex_shutdown")
 
     monkeypatch.setattr(app_main, "start_cleanup_task", fake_start_cleanup_task)
     monkeypatch.setattr(app_main, "stop_cleanup_task", fake_stop_cleanup_task)
+    monkeypatch.setattr(app_main, "start_plex_naming_task", fake_start_plex_naming_task)
+    monkeypatch.setattr(app_main, "stop_plex_naming_task", fake_stop_plex_naming_task)
 
     with TestClient(app_main.app):
-        assert events == ["startup"]
+        assert events == ["startup", "plex_startup"]
 
-    assert events == ["startup", "shutdown"]
+    assert events == ["startup", "plex_startup", "plex_shutdown", "cleanup_shutdown"]
+
+
+def test_plex_naming_loop_processes_pending_intents_before_sleeping():
+    settings = SimpleNamespace(plex_naming_interval_seconds=15)
+    process_calls = []
+    sleep_calls = []
+
+    async def fake_process(arg):
+        process_calls.append(arg)
+        return {"status": "success", "processed_count": 1, "renamed_count": 1}
+
+    async def fake_sleep(interval):
+        sleep_calls.append(interval)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            app_main._plex_naming_loop(
+                settings,
+                process_func=fake_process,
+                sleep_func=fake_sleep,
+            )
+        )
+
+    assert process_calls == [settings]
+    assert sleep_calls == [15.0]
 
 
 def test_cleanup_loop_runs_once_before_sleeping():
@@ -517,6 +561,16 @@ def test_build_prowlarr_search_params_accepts_structured_search_type():
 
     assert params["query"] == "{ImdbId:tt0045877}"
     assert params["type"] == "movie"
+
+
+def test_build_prowlarr_search_params_includes_structured_tv_season_and_episode():
+    request = SearchRequest(query="{ImdbId:tt22202452}", media_type="tv", season=2, episode=3)
+
+    params = build_prowlarr_search_params(request, search_type="tvsearch")
+
+    assert params["type"] == "tvsearch"
+    assert params["query"] == "{ImdbId:tt22202452} {Season:2} {Episode:3}"
+    assert "season" not in params and "episode" not in params
 
 
 def test_build_prowlarr_search_params_includes_indexer_ids_when_provided():
@@ -931,7 +985,7 @@ def test_download_endpoint_uses_query_context_to_keep_manual_selection_in_tv_pat
     assert payload["media_type"] == "tv"
     assert queued == {
         "download_link": "magnet:?xt=urn:btih:abcdef",
-        "save_path": "/downloads/tv/Example Show",
+        "save_path": "/downloads/tv/Example Show (2025)",
         "requester_id": "telegram:123456789",
     }
 
@@ -989,6 +1043,82 @@ def test_download_endpoint_rejects_unverified_or_unlisted_snapshot_links(
 
     assert response.status_code == 400
     assert response.json()["detail"] == expected_detail
+
+
+def test_download_registers_verified_canonical_context_for_plex_naming(monkeypatch, tmp_path):
+    from mpilot.acquisition.models import TorrentStatus
+
+    download_link = "magnet:?xt=urn:btih:abcdef"
+    QuerySnapshotStore(str(tmp_path)).create(
+        query_id="query-plex-naming",
+        request={
+            "input": "tt0266697",
+            "query": "tt0266697",
+            "imdb_id": "tt0266697",
+            "media_type": "movie",
+            "canonical_title": "Kill Bill: Vol. 1",
+            "canonical_year": 2003,
+            "title_aliases": [],
+            "requester_id": None,
+        },
+        status="imdb_ready",
+        reason="imdb_results_ready",
+        results=[
+            SearchResult(
+                title="Kill.Bill.Vol.1.2003.1080p.BluRay",
+                download_link=download_link,
+                info_hash="abcdef",
+                verification_status="imdb_verified",
+                verification_reason="title_year",
+            )
+        ],
+    )
+    calls = {}
+
+    async def fake_add_download(download_link, settings, *, save_path=None, requester_id=None):
+        return TorrentStatus(
+            name="Kill.Bill.Vol.1.2003.1080p.BluRay",
+            state="downloading",
+            progress=0.1,
+            size=1_000,
+            seeds=2,
+            hash="abcdef",
+        )
+
+    def fake_register(settings, *, info_hash, context):
+        calls["register"] = {"hash": info_hash, "context": context}
+
+    async def fake_process(settings, *, info_hash=None):
+        calls["process"] = info_hash
+        return {"status": "success", "processed_count": 1, "renamed_count": 1}
+
+    monkeypatch.setattr("mpilot.api.download.add_download_to_qbittorrent", fake_add_download)
+    monkeypatch.setattr("mpilot.api.download.register_plex_rename", fake_register)
+    monkeypatch.setattr("mpilot.api.download.process_pending_plex_renames", fake_process)
+    monkeypatch.setattr(
+        "mpilot.api.download.get_settings",
+        lambda: SimpleNamespace(
+            query_snapshot_dir=str(tmp_path),
+            qbitlarr_save_path_movie="/downloads/movies",
+            qbitlarr_save_path_movie_4k="/downloads/movies-4k",
+            qbitlarr_save_path_tv="/downloads/tv",
+            qbitlarr_extra_save_paths=None,
+            plex_naming_enabled=True,
+        ),
+    )
+
+    response = TestClient(app).post(
+        "/download",
+        json={"download_link": download_link, "query_id": "query-plex-naming"},
+    )
+
+    assert response.status_code == 200
+    assert calls["register"]["hash"] == "abcdef"
+    context = calls["register"]["context"]
+    assert context.title == "Kill Bill: Vol. 1"
+    assert context.year == 2003
+    assert context.media_type == "movie"
+    assert calls["process"] == "abcdef"
 
 
 def test_download_endpoint_revalidates_http_torrent_payload_identity(monkeypatch, tmp_path):
@@ -1084,6 +1214,24 @@ def test_download_title_from_link_reads_magnet_display_name():
     )
 
     assert title == "Example Show S01E01 1080p"
+
+
+def test_download_title_from_link_reads_peer_link_redirect_display_name(monkeypatch):
+    async def redirect_to_magnet(download_link, settings):
+        raise _TorrentPeerLinkRedirect(
+            "magnet:?xt=urn:btih:abcdef&dn=Example%20Show%20S01%20Complete%201080p"
+        )
+
+    monkeypatch.setattr("mpilot.api.download._download_torrent_file", redirect_to_magnet)
+
+    title = asyncio.run(
+        _download_title_from_link(
+            "http://prowlarr.test/7/download?link=example",
+            SimpleNamespace(),
+        )
+    )
+
+    assert title == "Example Show S01 Complete 1080p"
 
 
 def test_download_endpoint_rejects_save_path_outside_allowed_roots(monkeypatch):
@@ -1373,9 +1521,10 @@ def test_rendered_downloads_status_endpoint_returns_chat_message_and_watch_polic
         "⬇️ Ubuntu 24.04\n"
         "🟩🟩🟩🟩🟩⬜⬜⬜⬜⬜ 50%\n"
         "💾 500 MB / 1 GB\n"
-        "⚡ Speed: 2 MB/s\n"
-        "⏱️ ETA: 10m"
+        "⚡ 2 MB/s\n"
+        "⏱️ 10m"
     )
+    assert payload["message_key"] == "download_status_list"
     assert payload["watch_policy"]["max_duration_seconds"] == 900
     assert payload["watch_policy"]["update_interval_seconds"] == 3
     assert payload["watch_policy"]["completion_notifications_are_separate"] is True
@@ -1411,9 +1560,10 @@ def test_rendered_download_status_endpoint_returns_single_status_message(monkeyp
         "⬇️ Ubuntu 24.04\n"
         "🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 40%\n"
         "💾 812 MB / 2 GB\n"
-        "⚡ Speed: 12.4 MB/s\n"
-        "⏱️ ETA: 1m 36s"
+        "⚡ 12.4 MB/s\n"
+        "⏱️ 1m 36s"
     )
+    assert payload["message_key"] == "download_status"
     assert payload["download"]["hash"] == "abcdef1234567890"
 
 
@@ -1519,8 +1669,13 @@ def test_mcp_mount_exposes_acquisition_operations():
     assert handle_operation["operationId"] == "acquisition_handle"
     assert snapshot_operation["operationId"] == "acquisition_get_query_snapshot"
     assert acquisition_operations == {
-            "acquisition_download",
-            "acquisition_complementary_search",
+        "acquisition_prepare_movie_library",
+        "acquisition_classify_movie_library",
+        "acquisition_movie_library_options",
+        "acquisition_movie_library_move",
+        "acquisition_download",
+        "acquisition_complementary_search",
+        "acquisition_confirm_tv",
         "acquisition_delete_download",
         "acquisition_get_download_status",
         "acquisition_get_query_snapshot",
@@ -1533,5 +1688,6 @@ def test_mcp_mount_exposes_acquisition_operations():
         "acquisition_render_downloads_status",
         "acquisition_resume_download",
         "acquisition_search",
+        "acquisition_search_tv_season",
     }
     assert any(getattr(route, "path", "") == "/mcp" for route in app.routes)

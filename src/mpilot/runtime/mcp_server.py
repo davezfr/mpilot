@@ -4,6 +4,8 @@ import os
 import sys
 from typing import Any, Dict, List, Optional
 
+from mpilot.core.agent_language import AGENT_LANGUAGE_INSTRUCTIONS
+
 from . import MediaWorkflowRuntime, RuntimeStoreError
 from .cli import _mapped_content_path, default_runtime_store_dir
 from .dispatcher import reconcile_terminal_babelarr_jobs
@@ -11,7 +13,8 @@ from .dispatcher import reconcile_terminal_babelarr_jobs
 
 SERVER_NAME = "runtime"
 SERVER_INSTRUCTIONS = (
-    "Coordinate cross-MCP media workflows. Use this server to record acquisition "
+    AGENT_LANGUAGE_INSTRUCTIONS
+    + " Coordinate cross-MCP media workflows. Use this server to record acquisition "
     "download state, attach subtitle intent, record combined download plus "
     "subtitle requests, record local/Plex video subtitle requests, claim ready "
     "MPilot subtitle actions, inspect the global subtitle queue, record downstream subtitle job "

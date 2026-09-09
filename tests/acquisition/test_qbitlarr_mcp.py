@@ -5,16 +5,22 @@ import httpx
 import pytest
 
 from mpilot.acquisition.client import AcquisitionApiClient, AcquisitionApiError, get_acquisition_client
-from mpilot.mcp.acquisition_helpers import _prepare_agent_handle_payload
+from mpilot.mcp.acquisition_helpers import (
+    _prepare_agent_handle_payload,
+    _prepare_agent_localized_payload,
+    _snapshot_result_download_link,
+)
 
 
 def test_agent_handle_payload_for_release_choices_uses_clarify_safe_fields():
     payload = {
         "status": "success",
         "action": "show_results",
+            "snapshot_version": 1,
         "search_strategy": "imdb",
         "results_verified_by_imdb_id": True,
         "message": "Here are the top results, please reply with the number:",
+        "message_key": "release_choices",
         "choices_table": "1.  WEBRip  H.265  🧲 3635  💾 1.8GB",
         "choice_display": "Here are the top results\n\n```text\n1.  WEBRip  H.265  🧲 3635  💾 1.8GB\n```",
         "choice_buttons": [{"index": 1, "text": "1", "value": "1"}],
@@ -48,20 +54,23 @@ def test_agent_handle_payload_for_release_choices_uses_clarify_safe_fields():
     assert "choice_display" not in agent_payload
     assert "choice_buttons" not in agent_payload
     assert "choice_rich_message" not in agent_payload
+    assert "message" not in agent_payload
+    assert all("download_link" not in result for result in agent_payload["results"])
     assert agent_payload["agent_clarify"] == {
-        "question": "Choose a version to download:",
+        "question_key": "release_choice_required",
+        "question_icon": "❓",
         "display_table": (
             "1.  WEBRip  H.265  🧲 3635  💾 1.8GB\n"
             "2.  WEBRip  H.265  🧲 1100  💾 2.3GB"
         ),
-        "display_notice": (
-            "• 🧲: Seed activity; more seeders usually download faster.\n"
-            "• 💾: File size; smaller files usually download faster."
-        ),
+        "legend": [
+            {"symbol": "🧲", "metric": "seed_activity", "guidance": "higher_is_usually_faster"},
+            {"symbol": "💾", "metric": "file_size", "guidance": "smaller_is_usually_faster"},
+        ],
         "choices": ["1", "2", "🔎"],
         "response_mapping": [
-            {"choice": "1", "response": "1", "index": 1},
-            {"choice": "2", "response": "2", "index": 2},
+            {"choice": "1", "response": "1", "index": 1, "query_id": "query-123", "snapshot_version": 1},
+            {"choice": "2", "response": "2", "index": 2, "query_id": "query-123", "snapshot_version": 1},
             {
                 "choice": "🔎",
                 "response": "🔎",
@@ -72,10 +81,34 @@ def test_agent_handle_payload_for_release_choices_uses_clarify_safe_fields():
     }
 
 
+def test_snapshot_result_download_link_resolves_latest_results_by_one_based_index():
+    snapshot = {
+        "snapshots": [
+            {"results": [{"download_link": "https://example.test/old.torrent"}]},
+            {
+                "results": [
+                    {"download_link": "magnet:?xt=urn:btih:first"},
+                    {"download_link": "magnet:?xt=urn:btih:second"},
+                ]
+            },
+        ]
+    }
+
+    snapshot["snapshots"][-1]["version"] = 2
+    assert _snapshot_result_download_link(snapshot, 2, 2) == "magnet:?xt=urn:btih:second"
+
+
+@pytest.mark.parametrize("result_index", [0, -1, True])
+def test_snapshot_result_download_link_rejects_invalid_indexes(result_index):
+    with pytest.raises(ValueError, match="positive integer"):
+        _snapshot_result_download_link({"snapshots": []}, result_index)
+
+
 def test_agent_handle_payload_returns_five_releases_plus_complementary_action():
     payload = {
         "status": "success",
         "action": "show_results",
+            "snapshot_version": 1,
         "search_strategy": "imdb",
         "results_verified_by_imdb_id": True,
         "query_id": "query-456",
@@ -101,11 +134,11 @@ def test_agent_handle_payload_returns_five_releases_plus_complementary_action():
     assert "5." in display_table
     assert agent_payload["agent_clarify"]["choices"] == ["1", "2", "3", "4", "5", "🔎"]
     assert agent_payload["agent_clarify"]["response_mapping"] == [
-        {"choice": "1", "response": "1", "index": 1},
-        {"choice": "2", "response": "2", "index": 2},
-        {"choice": "3", "response": "3", "index": 3},
-        {"choice": "4", "response": "4", "index": 4},
-        {"choice": "5", "response": "5", "index": 5},
+        {"choice": "1", "response": "1", "index": 1, "query_id": "query-456", "snapshot_version": 1},
+        {"choice": "2", "response": "2", "index": 2, "query_id": "query-456", "snapshot_version": 1},
+        {"choice": "3", "response": "3", "index": 3, "query_id": "query-456", "snapshot_version": 1},
+        {"choice": "4", "response": "4", "index": 4, "query_id": "query-456", "snapshot_version": 1},
+        {"choice": "5", "response": "5", "index": 5, "query_id": "query-456", "snapshot_version": 1},
         {
             "choice": "🔎",
             "response": "🔎",
@@ -119,6 +152,7 @@ def test_agent_handle_payload_for_unverified_results_keeps_title_and_indexer():
     payload = {
         "status": "success",
         "action": "show_results",
+            "snapshot_version": 1,
         "search_strategy": "complementary",
         "results_verified_by_imdb_id": False,
         "query_id": "query-complementary",
@@ -159,8 +193,8 @@ def test_agent_handle_payload_for_unverified_results_keeps_title_and_indexer():
     )
     assert agent_payload["agent_clarify"]["choices"] == ["1", "2"]
     assert agent_payload["agent_clarify"]["response_mapping"] == [
-        {"choice": "1", "response": "1", "index": 1},
-        {"choice": "2", "response": "2", "index": 2},
+        {"choice": "1", "response": "1", "index": 1, "query_id": "query-complementary", "snapshot_version": 1},
+        {"choice": "2", "response": "2", "index": 2, "query_id": "query-complementary", "snapshot_version": 1},
     ]
 
 
@@ -169,6 +203,7 @@ def test_agent_handle_payload_for_title_choices_uses_label_only_choices():
         "status": "success",
         "action": "choose_title",
         "message": "I found a few possible matches. Reply with the number of the title you mean:",
+        "message_key": "title_choice_required",
         "choices_table": "1. 🎬 Parasite (2019)\n2. 📺 Parasite (1982)",
         "choice_display": "I found a few possible matches.\n\n```text\n1. 🎬 Parasite (2019)\n```",
         "choice_buttons": [{"index": 1, "text": "1", "value": "1"}],
@@ -199,8 +234,10 @@ def test_agent_handle_payload_for_title_choices_uses_label_only_choices():
     assert "choice_display" not in agent_payload
     assert "choice_buttons" not in agent_payload
     assert "choice_rich_message" not in agent_payload
+    assert "message" not in agent_payload
     assert agent_payload["agent_clarify"] == {
-        "question": "Choose a title:",
+        "question_key": "title_choice_required",
+        "question_icon": "❓",
         "display_table": "1. 🎬 Parasite (2019)\n2. 📺 Parasite (1982)",
         "choices": ["1", "2"],
         "response_mapping": [
@@ -208,6 +245,285 @@ def test_agent_handle_payload_for_title_choices_uses_label_only_choices():
             {"choice": "2", "response": "2", "index": 2},
         ],
     }
+
+
+def test_agent_handle_payload_for_single_title_uses_confirm_choice():
+    agent_payload = _prepare_agent_handle_payload(
+        {
+            "status": "success",
+            "action": "choose_title",
+            "message_key": "title_choice_required",
+            "candidates": [
+                {
+                    "index": 1,
+                    "title": "Disclosure Day",
+                    "year": 2026,
+                    "imdb_id": "tt0000001",
+                    "media_type": "movie",
+                    "label": "🎬 Disclosure Day (2026)",
+                }
+            ],
+        }
+    )
+
+    assert agent_payload["agent_clarify"]["display_table"] == "🎬 Disclosure Day (2026)"
+    assert agent_payload["agent_clarify"]["choices"] == ["✅"]
+    assert agent_payload["agent_clarify"]["response_mapping"] == [
+        {"choice": "✅", "response": "✅", "index": 1}
+    ]
+
+
+def test_agent_handle_payload_for_single_release_uses_confirm_choice_and_complementary_action():
+    agent_payload = _prepare_agent_handle_payload(
+        {
+            "status": "success",
+            "action": "show_results",
+            "snapshot_version": 1,
+            "search_strategy": "imdb",
+            "results_verified_by_imdb_id": True,
+            "query_id": "query-single",
+            "media_type": "movie",
+            "media_title": "Disclosure Day",
+            "media_year": 2026,
+            "results": [
+                {
+                    "index": 1,
+                    "title": "Disclosure.Day.2026.1080p.WEB-DL.H.264",
+                    "quality": "1080p WEB-DL H.264",
+                    "seeders": 25,
+                    "size": 2_000_000_000,
+                    "download_link": "https://example.test/disclosure-day.torrent",
+                }
+            ],
+        }
+    )
+
+    assert agent_payload["agent_clarify"]["question_icon"] == "❓"
+    assert agent_payload["agent_clarify"]["media_heading"] == "🎬 Disclosure Day (2026)"
+    assert not agent_payload["agent_clarify"]["display_table"].startswith("1.")
+    assert agent_payload["agent_clarify"]["choices"] == ["✅", "🔎"]
+    assert agent_payload["agent_clarify"]["response_mapping"] == [
+        {"choice": "✅", "response": "✅", "index": 1, "query_id": "query-single", "snapshot_version": 1},
+        {
+            "choice": "🔎",
+            "response": "🔎",
+            "action": "complementary_search",
+            "query_id": "query-single",
+        },
+    ]
+
+
+def test_agent_payload_removes_fixed_language_fallback_when_semantic_key_exists():
+    agent_payload = _prepare_agent_handle_payload(
+        {
+            "status": "not_found",
+            "action": "needs_imdb",
+            "message": "Please send an IMDb ID.",
+            "message_key": "title_unresolved_needs_imdb",
+            "message_params": {},
+        }
+    )
+
+    assert "message" not in agent_payload
+    assert agent_payload["message_key"] == "title_unresolved_needs_imdb"
+
+
+def test_agent_handle_payload_for_tv_season_returns_structured_continuation():
+    agent_payload = _prepare_agent_handle_payload(
+        {
+            "status": "success",
+            "action": "choose_season",
+            "message": "Which season?",
+            "message_key": "tv_season_required",
+            "query_id": "query-tv",
+            "media_type": "tv",
+            "media_title": "Example Show",
+            "media_year": 2012,
+            "content_scope": "series",
+            "imdb_seasons": [1, 2, 3],
+            "season_count": 3,
+            "season_metadata_source": "imdb",
+            "latest_season_may_be_ongoing_or_upcoming": True,
+            "results": [],
+        }
+    )
+
+    assert "message" not in agent_payload
+    assert agent_payload["agent_clarify"] == {
+        "question_key": "tv_season_or_episode_required",
+        "question_icon": "❓",
+        "media_heading": "📺 Example Show (2012)",
+        "input": {
+            "type": "tv_selection",
+            "season_format": "Sxx",
+            "episode_format": "SxxEyy",
+            "episode_example": "S01E03",
+        },
+        "choices": ["S01", "S02", "S03"],
+        "response_mapping": [
+            {
+                "choice": "S01",
+                "response": "S01",
+                "action": "search_tv_selection",
+                "query_id": "query-tv",
+                "season": 1,
+                "episode": None,
+            },
+            {
+                "choice": "S02",
+                "response": "S02",
+                "action": "search_tv_selection",
+                "query_id": "query-tv",
+                "season": 2,
+                "episode": None,
+            },
+            {
+                "choice": "S03",
+                "response": "S03",
+                "action": "search_tv_selection",
+                "query_id": "query-tv",
+                "season": 3,
+                "episode": None,
+            },
+        ],
+        "imdb_seasons": [1, 2, 3],
+        "season_count": 3,
+        "latest_season": 3,
+        "latest_season_may_be_ongoing_or_upcoming": True,
+        "continuation": {
+            "tool": "acquisition_search_tv_season",
+            "query_id": "query-tv",
+            "arguments": {"season": "required", "episode": "optional"},
+        },
+    }
+
+
+def test_agent_handle_payload_for_direct_tv_episode_uses_episode_question_key():
+    agent_payload = _prepare_agent_handle_payload(
+        {
+            "status": "success",
+            "action": "show_results",
+            "snapshot_version": 1,
+            "message": "Choose one.",
+            "message_key": "tv_episode_choices",
+            "query_id": "query-tv",
+            "media_type": "tv",
+            "media_title": "Example Show",
+            "media_year": 2012,
+            "content_scope": "episode",
+            "season": 1,
+            "episodes": [3],
+            "results_verified_by_imdb_id": True,
+            "results": [
+                {
+                    "index": 1,
+                    "title": "Example.Show.S01E03.1080p.WEB-DL.H.264",
+                    "quality": "1080p WEB-DL H.264",
+                    "seeders": 10,
+                    "size": 1_000_000_000,
+                    "download_link": "https://example.test/e3.torrent",
+                    "content_scope": "episode",
+                    "season": 1,
+                    "episodes": [3],
+                }
+            ],
+        }
+    )
+
+    clarify = agent_payload["agent_clarify"]
+    assert clarify["question_key"] == "tv_episode_choice_required"
+    assert "Example.Show.S01E03" in clarify["display_table"]
+
+
+def test_agent_handle_payload_for_tv_identity_requires_exact_confirmation_first():
+    agent_payload = _prepare_agent_handle_payload(
+        {
+            "status": "success",
+            "action": "confirm_tv",
+            "message": "Please confirm this series.",
+            "message_key": "tv_identity_confirmation_required",
+            "query_id": "query-tv",
+            "media_type": "tv",
+            "media_title": "Example Show",
+            "media_year": 2012,
+            "content_scope": "series",
+            "results": [],
+        }
+    )
+
+    assert "message" not in agent_payload
+    assert agent_payload["agent_clarify"] == {
+        "question_key": "tv_identity_confirmation_required",
+        "question_icon": "❓",
+        "display_table": "📺 Example Show (2012)",
+        "choices": ["✅"],
+        "response_mapping": [
+            {
+                "choice": "✅",
+                "response": "✅",
+                "action": "confirm_tv",
+                "query_id": "query-tv",
+            }
+        ],
+        "continuation": {"tool": "acquisition_confirm_tv", "query_id": "query-tv"},
+    }
+
+
+def test_agent_handle_payload_for_episode_bundle_uses_icon_confirmation():
+    agent_payload = _prepare_agent_handle_payload(
+        {
+            "status": "success",
+            "action": "confirm_episode_bundle",
+            "snapshot_version": 1,
+            "message": "Download together?",
+            "message_key": "tv_episode_bundle_confirmation",
+            "query_id": "query-tv",
+            "content_scope": "episode_bundle",
+            "results_verified_by_imdb_id": True,
+            "results": [
+                {
+                    "index": 1,
+                    "title": "Pluribus.S01E01.1080p.WEB-DL.H.264",
+                    "quality": "1080p WEB-DL H.264",
+                    "seeders": 10,
+                    "size": 2_000_000_000,
+                    "download_link": "https://example.test/e1.torrent",
+                    "content_scope": "episode",
+                    "season": 1,
+                    "episodes": [1],
+                }
+            ],
+        }
+    )
+
+    clarify = agent_payload["agent_clarify"]
+    assert "Pluribus.S01E01" in clarify["display_table"]
+    assert clarify["choices"] == ["✅", "❌"]
+    assert clarify["response_mapping"][0] == {
+        "choice": "✅",
+        "response": "✅",
+        "action": "download_episode_bundle",
+        "query_id": "query-tv",
+        "result_indexes": [1],
+        "snapshot_version": 1,
+    }
+
+
+def test_agent_status_payload_preserves_neutral_card_but_removes_timeout_fallback():
+    agent_payload = _prepare_agent_localized_payload(
+        {
+            "message": "⬇️ Example\n🟩⬜ 10%\n⚡ 2 MB/s",
+            "message_key": "download_status_list",
+            "watch_policy": {
+                "timeout_message": "Still downloading.",
+                "timeout_message_key": "download_tracking_expired",
+            },
+        }
+    )
+
+    assert agent_payload["message"].startswith("⬇️ Example")
+    assert "timeout_message" not in agent_payload["watch_policy"]
+    assert agent_payload["watch_policy"]["timeout_message_key"] == "download_tracking_expired"
 
 
 def test_qbitlarr_api_client_search_posts_expected_payload():

@@ -28,8 +28,8 @@ def test_render_download_status_returns_chat_progress_bar():
         "⬇️ ubuntu.iso\n"
         "🟩🟩🟩🟩⬜⬜⬜⬜⬜⬜ 40%\n"
         "💾 812 MB / 2 GB\n"
-        "⚡ Speed: 12.4 MB/s\n"
-        "⏱️ ETA: 1m 36s"
+        "⚡ 12.4 MB/s\n"
+        "⏱️ 1m 36s"
     )
 
 
@@ -82,6 +82,7 @@ def test_dynamic_progress_watch_policy_is_bounded_to_fifteen_minutes():
         "min_progress_delta": 0.03,
         "completion_notifications_are_separate": True,
         "timeout_message": "Still downloading. Ask for status again to refresh; completion will still notify you.",
+        "timeout_message_key": "download_tracking_expired",
     }
 
 
@@ -180,3 +181,18 @@ def test_render_download_status_near_complete_does_not_round_to_100_percent():
         "💾 2.1 GB / 2.1 GB"
     )
     assert [button["text"] for button in payload["buttons"]] == ["⏸️", "❌"]
+
+
+def test_progress_destination_uses_observed_folder_without_language_templates():
+    status = {"name": "Film", "hash": "a" * 40, "progress": 0.3,
+              "save_path": "/media/Movies - LGBT/",
+              "library_route": {"requested_path": "/media/Movies - FR"}}
+    for render in (render_download_status, render_tracking_expired_status):
+        message = render(status)
+        assert "📁 Movies - LGBT" in message
+        assert "Movies - FR" not in message
+        assert "/media/" not in message
+    status["progress"] = 1
+    assert "📁 Movies - LGBT" in render_download_status(status)
+    status["save_path"] = None
+    assert "📁" not in render_download_status(status)

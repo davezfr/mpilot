@@ -178,10 +178,25 @@ trusting provider ranking.
 
 Complementary title search is configured independently with
 `MPILOT_PROWLARR_COMPLEMENTARY_INDEXER_IDS`. It runs only after a successful
-IMDb pass produces zero identity-verified results or an explicit qbot `补充搜索`
-control phrase, derives a canonical `title + year` query from Wikidata, and
+IMDb pass produces zero identity-verified results or qbot recognizes an explicit
+complementary-search request in the current conversation language. The legacy
+exact control phrase `补充搜索` remains supported. MPilot derives a canonical
+`title + year` query from Wikidata and
 always returns locally title/year-validated manual choices. Indexer IDs are
 installation-specific, so the public default is empty.
+
+Agent-facing acquisition responses use language-independent `message_key` /
+`message_params` fields. The MCP adapter removes fixed-language prose fallbacks
+before returning them to the Agent, and clarify prompts use semantic keys plus
+structured tables and legends. The Agent must render those meanings in the
+current conversation language. REST responses retain English fallback strings
+for compatibility with non-Agent clients.
+
+For background download or subtitle notifications that are sent after the
+original Agent turn has ended, Agent hosts should pass `notification_language`
+from the current conversation. It is independent of subtitle source/target
+language. Optional follow-up prose such as `completion_followup_message` should
+also be authored by the Agent in the conversation language.
 
 Run `mpilot acquisition indexers` (or call `acquisition_list_indexers`) to see
 the central summary. Each row includes the effective `imdb_search_mode` and

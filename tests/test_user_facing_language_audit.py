@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWED_LOCALIZED_FUNCTIONS = {
+    "src/mpilot/mcp/resource_monitor.py": {"_available_message"},
     "src/mpilot/mcp/acquisition_notifications.py": {
         "_abandoned_message",
         "_completion_hook_failed_message",
@@ -65,3 +66,16 @@ def test_chinese_runtime_literals_are_only_language_selected_or_legacy_input():
             offenders.append(f"{relative}:{node.lineno}:{function_name or '<module>'}")
 
     assert offenders == []
+
+
+def test_resource_monitor_notification_uses_saved_requester_language():
+    from mpilot.mcp.resource_monitor import _available_message
+
+    watch = {"title": "Example", "imdb_id": "tt1234567"}
+    for language, expected in [("zh-CN", "你监控"), ("en", "A release was found"),
+                               ("fr-FR", "Une ressource a été trouvée")]:
+        message = _available_message({**watch, "notification_language": language})
+        assert expected in message
+        assert "https://www.imdb.com/title/tt1234567/" in message
+        assert "Example" in message
+        assert _contains_han(message) == language.startswith("zh")

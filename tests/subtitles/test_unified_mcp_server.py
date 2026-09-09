@@ -15,9 +15,10 @@ from mpilot.runtime import RuntimeStoreError
 
 
 class FakeFastMCP:
-    def __init__(self, name, instructions=None):
+    def __init__(self, name, instructions=None, lifespan=None):
         self.name = name
         self.instructions = instructions
+        self.lifespan = lifespan
         self.tool_names = []
         self.tool_docs = {}
         self.tool_functions = {}
@@ -64,6 +65,14 @@ class FakeAcquisitionClient:
         self.calls.append({"query_id": query_id})
         return dict(self.payload)
 
+    async def confirm_tv(self, query_id):
+        self.calls.append({"query_id": query_id})
+        return dict(self.payload)
+
+    async def search_tv_season(self, query_id, season, episode=None):
+        self.calls.append({"query_id": query_id, "season": season, "episode": episode})
+        return dict(self.payload)
+
 
 class UnifiedMcpServerTests(unittest.TestCase):
     def test_create_mcp_server_registers_full_tool_union_when_configured(self):
@@ -82,6 +91,8 @@ class UnifiedMcpServerTests(unittest.TestCase):
             {
                 "acquisition_handle",
                 "acquisition_complementary_search",
+                "acquisition_confirm_tv",
+                "acquisition_search_tv_season",
                 "acquisition_download",
                 "job_create",
                 "job_start",
@@ -102,8 +113,15 @@ class UnifiedMcpServerTests(unittest.TestCase):
         self.assertNotIn("qbitlarr_download", server.tool_names)
         self.assertNotIn("record_qbitlarr_download_with_subtitle_intent", server.tool_names)
         self.assertIn("agent_clarify.display_table", server.tool_docs["acquisition_handle"])
+        self.assertIn("current conversation", server.instructions)
+        self.assertIn("question_key", server.tool_docs["acquisition_handle"])
+        self.assertIn("question_icon", server.tool_docs["acquisition_handle"])
+        self.assertIn("media_heading", server.tool_docs["acquisition_handle"])
+        self.assertIn("structured metrics", server.tool_docs["acquisition_handle"])
         self.assertIn("acquisition_download", server.tool_docs["acquisition_handle"])
         self.assertIn("qbot protocol", server.tool_docs["acquisition_complementary_search"])
+        self.assertIn("confirms the exact series", server.tool_docs["acquisition_confirm_tv"])
+        self.assertIn("complete-season", server.tool_docs["acquisition_search_tv_season"])
         self.assertIn("补充搜索", server.tool_docs["acquisition_complementary_search"])
         self.assertIn("there is no active query_id", server.tool_docs["acquisition_complementary_search"])
         self.assertIn("Never", server.tool_docs["acquisition_complementary_search"])
@@ -115,6 +133,8 @@ class UnifiedMcpServerTests(unittest.TestCase):
 
         self.assertIn("acquisition_handle", server.tool_names)
         self.assertIn("acquisition_complementary_search", server.tool_names)
+        self.assertIn("acquisition_confirm_tv", server.tool_names)
+        self.assertIn("acquisition_search_tv_season", server.tool_names)
         self.assertIn("media_request", server.tool_names)
         self.assertNotIn("queue_status", server.tool_names)
         self.assertNotIn("workflow_show", server.tool_names)
@@ -136,8 +156,11 @@ class UnifiedMcpServerTests(unittest.TestCase):
             {
                 "status": "success",
                 "action": "show_results",
+                "query_id": "query-123",
+                "snapshot_version": 2,
                 "results_verified_by_imdb_id": False,
                 "message": "Not IMDb-verified.",
+                "message_key": "complementary_results_user_requested",
                 "choice_buttons": [{"index": 1, "text": "1", "value": "1"}],
                 "results": [
                     {
@@ -159,10 +182,97 @@ class UnifiedMcpServerTests(unittest.TestCase):
             payload = asyncio.run(server.tool_functions["acquisition_complementary_search"]("query-123"))
 
         self.assertEqual(client.calls, [{"query_id": "query-123"}])
-        self.assertEqual(payload["agent_clarify"]["choices"], ["1"])
+        self.assertEqual(payload["agent_clarify"]["choices"], ["✅"])
+        self.assertEqual(
+            payload["agent_clarify"]["response_mapping"],
+            [{"choice": "✅", "response": "✅", "index": 1, "query_id": "query-123", "snapshot_version": 2}],
+        )
+        self.assertFalse(payload["agent_clarify"]["display_table"].startswith("1."))
         self.assertIn("Sarajevo.Safari.2022.1080p.HDTV.x264", payload["agent_clarify"]["display_table"])
         self.assertIn("RuTracker", payload["agent_clarify"]["display_table"])
         self.assertNotIn("choice_buttons", payload)
+        self.assertNotIn("message", payload)
+
+    def test_tv_season_tool_prepares_title_visible_pack_choices(self):
+        client = FakeAcquisitionClient(
+            {
+                "status": "success",
+                "action": "show_results",
+                "content_scope": "season_pack",
+                "results_verified_by_imdb_id": True,
+                "message": "Choose a pack.",
+                "message_key": "tv_season_pack_choices",
+                "query_id": "query-tv",
+                "media_type": "tv",
+                "media_title": "Pluribus",
+                "media_year": 2025,
+                "results": [
+                    {
+                        "index": 1,
+                        "title": "Pluribus.S01.Complete.1080p.WEB-DL.H.264",
+                        "quality": "1080p WEB-DL H.264",
+                        "seeders": 25,
+                        "size": 10_000_000_000,
+                        "download_link": "https://example.test/pack.torrent",
+                        "indexer": "TV Indexer",
+                        "content_scope": "season_pack",
+                        "season": 1,
+                    }
+                ],
+            }
+        )
+        server = FakeFastMCP("mpilot")
+
+        with patch.object(unified, "get_acquisition_client", return_value=client):
+            unified._register_acquisition_tools(server, FakeNotifier())
+            payload = asyncio.run(server.tool_functions["acquisition_search_tv_season"]("query-tv", 1))
+
+        self.assertEqual(client.calls, [{"query_id": "query-tv", "season": 1, "episode": None}])
+        self.assertIn("Pluribus.S01.Complete", payload["agent_clarify"]["display_table"])
+        self.assertEqual(payload["agent_clarify"]["question_key"], "tv_season_pack_choice_required")
+        self.assertEqual(payload["agent_clarify"]["question_icon"], "❓")
+        self.assertEqual(payload["agent_clarify"]["media_heading"], "📺 Pluribus (2025)")
+        self.assertNotIn("message", payload)
+
+    def test_tv_confirmation_tool_returns_imdb_seasons_and_episode_input_prompt(self):
+        client = FakeAcquisitionClient(
+            {
+                "status": "success",
+                "action": "choose_season",
+                "message": "Which season?",
+                "message_key": "tv_season_or_episode_required",
+                "query_id": "query-tv",
+                "media_type": "tv",
+                "media_title": "Pluribus",
+                "media_year": 2025,
+                "content_scope": "series",
+                "imdb_seasons": [1, 2],
+                "season_count": 2,
+                "season_metadata_source": "imdb",
+                "latest_season_may_be_ongoing_or_upcoming": True,
+                "results": [],
+            }
+        )
+        server = FakeFastMCP("mpilot")
+
+        with patch.object(unified, "get_acquisition_client", return_value=client):
+            unified._register_acquisition_tools(server, FakeNotifier())
+            payload = asyncio.run(server.tool_functions["acquisition_confirm_tv"]("query-tv"))
+
+        self.assertEqual(client.calls, [{"query_id": "query-tv"}])
+        self.assertEqual(payload["action"], "choose_season")
+        self.assertEqual(payload["agent_clarify"]["input"]["type"], "tv_selection")
+        self.assertEqual(payload["agent_clarify"]["input"]["episode_example"], "S01E03")
+        self.assertEqual(payload["agent_clarify"]["choices"], ["S01", "S02"])
+        self.assertTrue(payload["agent_clarify"]["latest_season_may_be_ongoing_or_upcoming"])
+        self.assertEqual(
+            payload["agent_clarify"]["continuation"],
+            {
+                "tool": "acquisition_search_tv_season",
+                "query_id": "query-tv",
+                "arguments": {"season": "required", "episode": "optional"},
+            },
+        )
 
     def test_operator_and_destructive_tools_require_explicit_opt_in(self):
         server = _create_server_with_env(
@@ -233,6 +343,8 @@ class UnifiedMcpServerTests(unittest.TestCase):
                     subtitle_target_language="zh",
                     subtitle_source_language="en",
                     output_mode="bilingual-ass",
+                    notification_language="fr",
+                    completion_followup_message="Téléchargement terminé, traitement des sous-titres en cours.",
                     mode="auto",
                 )
             )
@@ -242,6 +354,7 @@ class UnifiedMcpServerTests(unittest.TestCase):
         self.assertEqual(calls[0]["requester_id"], "user-123")
         self.assertEqual(calls[0]["info_hash"], "abc123")
         self.assertEqual(calls[0]["target_language"], "zh")
+        self.assertEqual(calls[0]["notification_language"], "fr")
         self.assertEqual(calls[0]["output_mode"], "bilingual-ass")
         self.assertEqual(calls[0]["imdb_id"], "tt1234567")
         self.assertNotIn("runtime_store_dir", calls[0])
@@ -301,6 +414,8 @@ class UnifiedMcpServerTests(unittest.TestCase):
                     "Example Movie",
                     requester_id="user-123",
                     subtitle_target_language="zh",
+                    notification_language="zh-CN",
+                    completion_followup_message="下载完成后开始处理字幕。",
                 )
             )
 
@@ -311,6 +426,14 @@ class UnifiedMcpServerTests(unittest.TestCase):
         self.assertEqual(
             payload["subtitle_intent"]["continue_with"]["arguments"]["subtitle_target_language"],
             "zh",
+        )
+        self.assertEqual(
+            payload["subtitle_intent"]["continue_with"]["arguments"]["notification_language"],
+            "zh-CN",
+        )
+        self.assertEqual(
+            payload["subtitle_intent"]["continue_with"]["arguments"]["completion_followup_message"],
+            "下载完成后开始处理字幕。",
         )
         self.assertNotIn("runtime_store_dir", payload["subtitle_intent"]["continue_with"]["arguments"])
 
@@ -394,3 +517,53 @@ def _create_server_with_env(env):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_movie_monitor_offer_and_tools(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from mpilot.acquisition.client import AcquisitionApiClient
+
+    monkeypatch.setenv("MPILOT_RESOURCE_WATCH_STORE_PATH", str(tmp_path / "watches.json"))
+    client = AcquisitionApiClient("http://unused", requester_id="telegram:123")
+    client.complementary_search = AsyncMock(return_value={
+        "action": "show_results", "status": "not_found", "snapshot_status": "complementary_empty",
+        "imdb_id": "tt1234567", "media_type": "movie", "query_id": "query-empty", "results": [],
+    })
+    client.get_query_snapshot = AsyncMock(return_value={
+        "status": "complementary_empty", "snapshots": [{"results": []}],
+        "request": {"requester_id": "telegram:123", "imdb_id": "tt1234567",
+                    "canonical_title": "Example", "media_type": "movie"},
+    })
+    monkeypatch.setattr(unified, "get_acquisition_client", lambda: client)
+    server = FakeFastMCP("mpilot")
+    unified._register_acquisition_tools(server, FakeNotifier())
+    async def exercise():
+        tools = server.tool_functions
+        offer = await tools["acquisition_complementary_search"]("query-empty")
+        assert offer["resource_watch_offer"]["requires_user_confirmation"] is True
+        assert (await tools["acquisition_list_movie_monitors"]("telegram:123"))["watches"] == []
+        registered = await tools["acquisition_monitor_movie"]("query-empty", "telegram:123", confirmed=True)
+        assert registered["status"] == "success"
+        assert len((await tools["acquisition_list_movie_monitors"]("telegram:123"))["watches"]) == 1
+        assert (await tools["acquisition_cancel_movie_monitor"]("tt1234567", "telegram:123"))["status"] == "cancelled"
+        assert (await tools["acquisition_list_movie_monitors"]("telegram:123"))["watches"] == []
+    asyncio.run(exercise())
+
+
+def test_no_monitor_offer_when_primary_search_had_results(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    client = FakeAcquisitionClient({
+        "action": "show_results", "status": "not_found", "snapshot_status": "complementary_empty",
+        "imdb_id": "tt1234567", "media_type": "movie", "query_id": "query-empty", "results": [],
+    })
+    client.get_query_snapshot = AsyncMock(return_value={
+        "status": "complementary_empty", "snapshots": [{"results": [{"title": "available"}]}, {"results": []}],
+        "request": {"requester_id": "telegram:123", "imdb_id": "tt1234567",
+                    "canonical_title": "Example", "media_type": "movie"},
+    })
+    monkeypatch.setattr(unified, "get_acquisition_client", lambda: client)
+    server = FakeFastMCP("mpilot")
+    unified._register_acquisition_tools(server, FakeNotifier())
+    result = asyncio.run(server.tool_functions["acquisition_complementary_search"]("query-empty"))
+    assert "resource_watch_offer" not in result

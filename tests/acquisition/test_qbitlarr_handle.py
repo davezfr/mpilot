@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from mpilot.api.handle import _auto_download_message, _select_best_verified_result
+from mpilot.api.response_helpers import auto_download_message
+from mpilot.api.result_selection import select_best_verified_result
 from mpilot.acquisition.domain.quality import (
     calculate_score,
     contains_premium_quality_request,
@@ -295,6 +296,7 @@ def test_handle_keyword_with_multiple_candidates_returns_choose_title(monkeypatc
     payload = response.json()
     assert payload["status"] == "success"
     assert payload["action"] == "choose_title"
+    assert payload["message_key"] == "title_choice_required"
     _assert_english_message(payload)
     assert payload["query_id"] == "query-titles"
     assert payload["snapshot_status"] == "title_candidates"
@@ -318,8 +320,8 @@ def test_handle_keyword_with_multiple_candidates_returns_choose_title(monkeypatc
         "```"
     )
     assert payload["choice_buttons"] == [
-        {"index": 1, "text": "1", "value": "1"},
-        {"index": 2, "text": "2", "value": "2"},
+        {"index": 1, "text": "1", "value": "1", "query_id": None, "snapshot_version": None},
+        {"index": 2, "text": "2", "value": "2", "query_id": None, "snapshot_version": None},
     ]
     assert payload["ui_hints"]["closed_choice"] is True
     assert payload["choice_rich_message"]["format"] == "telegram-html"
@@ -329,23 +331,15 @@ def test_handle_keyword_with_multiple_candidates_returns_choose_title(monkeypatc
     assert "🎬 The Martian" in payload["choice_rich_message"]["html"]
 
 
-def test_handle_keyword_with_single_candidate_passes_through_to_release_search(monkeypatch, tmp_path):
-    queued: dict = {}
-
+def test_handle_keyword_with_single_candidate_still_requires_title_confirmation(monkeypatch, tmp_path):
     async def fake_candidates(query, settings, *, limit=5):
         return [_candidate("The Shawshank Redemption", imdb_id="tt0111161", year=1994)]
 
-    async def fake_search_prowlarr(request, settings):
-        # The release search is keyed by the resolved IMDb ID, not the raw keyword.
-        assert request.query == "tt0111161"
-        return [_result("The.Shawshank.Redemption.1994.1080p.WEB-DL.H.264-GRP", seeders=50, link_suffix="shawshank")]
-
-    async def fake_add_download(download_link, settings, *, save_path=None, requester_id=None):
-        queued["download_link"] = download_link
+    async def unexpected_search_prowlarr(request, settings):
+        raise AssertionError("A keyword candidate must be confirmed before release search")
 
     monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", fake_candidates)
-    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", fake_search_prowlarr)
-    monkeypatch.setattr("mpilot.api.handle.add_download_to_qbittorrent", fake_add_download)
+    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", unexpected_search_prowlarr)
     monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
 
     client = TestClient(app)
@@ -353,19 +347,188 @@ def test_handle_keyword_with_single_candidate_passes_through_to_release_search(m
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["action"] == "auto_download"
-    assert payload["imdb_id"] == "tt0111161"
-    assert queued["download_link"] == "https://example.test/shawshank.torrent"
+    assert payload["action"] == "choose_title"
+    assert payload["message_key"] == "title_choice_required"
+    assert payload["candidates"][0]["imdb_id"] == "tt0111161"
+
+
+def test_handle_keyword_explicit_year_rejects_conflicting_wikidata_candidate(monkeypatch, tmp_path):
+    async def fake_wikidata_candidates(query, settings, *, limit=5):
+        assert query == "Super Girl 2026"
+        return [_candidate("Super Girl", imdb_id="tt31317819", year=1989)]
+
+    async def fake_imdb_keyword_candidates(query, settings, *, limit=5):
+        assert query == "Super Girl 2026"
+        return [_candidate("Supergirl", imdb_id="tt8814476", year=2026)]
+
+    monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", fake_wikidata_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_imdb_keyword_candidates", fake_imdb_keyword_candidates)
+    monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
+
+    response = TestClient(app).post("/handle", json={"user_message": "Super Girl 2026"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["action"] == "choose_title"
+    assert [(candidate["title"], candidate["year"], candidate["imdb_id"]) for candidate in payload["candidates"]] == [
+        ("Supergirl", 2026, "tt8814476")
+    ]
+
+
+def test_handle_keyword_trailing_number_can_be_literal_title(monkeypatch, tmp_path):
+    async def fake_wikidata_candidates(query, settings, *, limit=5):
+        assert query == "Blade Runner 2049"
+        return [_candidate("Blade Runner 2049", imdb_id="tt1856101", year=2017)]
+
+    async def unexpected_imdb_fallback(query, settings, *, limit=5):
+        raise AssertionError("An exact full-title match must not treat 2049 as its release year")
+
+    monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", fake_wikidata_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_imdb_keyword_candidates", unexpected_imdb_fallback)
+    monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
+
+    response = TestClient(app).post("/handle", json={"user_message": "Blade Runner 2049"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["action"] == "choose_title"
+    assert payload["candidates"][0]["imdb_id"] == "tt1856101"
+
+
+def test_handle_plex_share_link_resolves_title_year_then_requires_title_confirmation(monkeypatch, tmp_path):
+    async def fake_plex_metadata(user_message, settings):
+        assert user_message == "https://l.plex.tv/7QWbkDNd"
+        return {
+            "source": "plex",
+            "source_url": user_message,
+            "resolved_url": "https://watch.plex.tv/movie/scary-movie-2026",
+            "title": "Scary Movie",
+            "year": 2026,
+            "media_type": "movie",
+        }
+
+    async def fake_candidates(query, settings, *, limit=5):
+        raise AssertionError("Plex URLs must use IMDb title suggestions, not fuzzy Wikidata search")
+
+    async def fake_imdb_candidates(title, settings, *, year=None, limit=5):
+        assert title == "Scary Movie"
+        assert year == 2026
+        return [_candidate("Scary Movie", imdb_id="tt32093575", year=2026)]
+
+    async def unexpected_search_prowlarr(request, settings):
+        raise AssertionError("Prowlarr must not run before the Plex title is confirmed")
+
+    monkeypatch.setattr("mpilot.api.handle.resolve_plex_metadata", fake_plex_metadata)
+    monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", fake_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_imdb_title_candidates", fake_imdb_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", unexpected_search_prowlarr)
+    monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr("mpilot.api.handle.create_query_id", lambda: "query-plex-title")
+
+    response = TestClient(app).post(
+        "/handle",
+        json={"user_message": "https://l.plex.tv/7QWbkDNd"},
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["action"] == "choose_title"
+    assert payload["message_key"] == "title_choice_required"
+    assert payload["candidates"] == [
+        {
+            "index": 1,
+            "title": "Scary Movie",
+            "year": 2026,
+            "imdb_id": "tt32093575",
+            "media_type": "movie",
+            "label": "🎬 Scary Movie (2026)",
+        }
+    ]
+    snapshot = QuerySnapshotStore(str(tmp_path)).read("query-plex-title")
+    assert snapshot.request["input"] == "https://l.plex.tv/7QWbkDNd"
+    assert snapshot.request["query"] == "Scary Movie 2026"
+
+
+def test_handle_plex_metadata_without_title_short_circuits_before_other_resolution(monkeypatch, tmp_path):
+    async def incomplete_plex_metadata(user_message, settings):
+        return {
+            "source": "plex",
+            "source_url": user_message,
+            "resolved_url": "https://watch.plex.tv/movie/unknown",
+        }
+
+    async def unexpected_external_resolution(user_message, settings):
+        raise AssertionError("Plex metadata without a title must stop before external resolution")
+
+    async def unexpected_candidates(*args, **kwargs):
+        raise AssertionError("Plex metadata without a title must not search title candidates")
+
+    monkeypatch.setattr("mpilot.api.handle.resolve_plex_metadata", incomplete_plex_metadata)
+    monkeypatch.setattr("mpilot.api.handle.resolve_external_movie_id", unexpected_external_resolution)
+    monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", unexpected_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_imdb_title_candidates", unexpected_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_imdb_keyword_candidates", unexpected_candidates)
+    monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr("mpilot.api.handle.create_query_id", lambda: "query-plex-no-title")
+
+    response = TestClient(app).post("/handle", json={"user_message": "https://l.plex.tv/unknown"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "not_found"
+    assert payload["action"] == "needs_imdb"
+    assert payload["snapshot_status"] == "plex_metadata_unresolved"
+
+
+def test_handle_keyword_falls_back_to_imdb_contraction_alias(monkeypatch, tmp_path):
+    async def no_wikidata_candidates(query, settings, *, limit=5):
+        assert query == "We are the millers"
+        return []
+
+    async def fake_imdb_keyword_candidates(query, settings, *, limit=5):
+        assert query == "We are the millers"
+        return [_candidate("We're the Millers", imdb_id="tt1723121", year=2013)]
+
+    async def unexpected_search_prowlarr(request, settings):
+        raise AssertionError("The IMDb fallback candidate must be confirmed before release search")
+
+    monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", no_wikidata_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_imdb_keyword_candidates", fake_imdb_keyword_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", unexpected_search_prowlarr)
+    monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
+    monkeypatch.setattr("mpilot.api.handle.create_query_id", lambda: "query-imdb-keyword-fallback")
+
+    response = TestClient(app).post("/handle", json={"user_message": "We are the millers"})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "success"
+    assert payload["action"] == "choose_title"
+    assert payload["snapshot_status"] == "title_candidates"
+    assert payload["candidates"] == [
+        {
+            "index": 1,
+            "title": "We're the Millers",
+            "year": 2013,
+            "imdb_id": "tt1723121",
+            "media_type": "movie",
+            "label": "🎬 We're the Millers (2013)",
+        }
+    ]
 
 
 def test_handle_keyword_with_no_candidates_asks_for_imdb(monkeypatch, tmp_path):
     async def fake_candidates(query, settings, *, limit=5):
         return []
 
+    async def fake_imdb_keyword_candidates(query, settings, *, limit=5):
+        return []
+
     async def unexpected_search_prowlarr(request, settings):
         raise AssertionError("Prowlarr must not be searched when no title can be identified")
 
     monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", fake_candidates)
+    monkeypatch.setattr("mpilot.api.handle.search_imdb_keyword_candidates", fake_imdb_keyword_candidates)
     monkeypatch.setattr("mpilot.api.handle.search_prowlarr", unexpected_search_prowlarr)
     monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
     monkeypatch.setattr("mpilot.api.handle.create_query_id", lambda: "query-needs-imdb")
@@ -377,6 +540,7 @@ def test_handle_keyword_with_no_candidates_asks_for_imdb(monkeypatch, tmp_path):
     payload = response.json()
     assert payload["status"] == "not_found"
     assert payload["action"] == "needs_imdb"
+    assert payload["message_key"] == "title_unresolved_needs_imdb"
     _assert_english_message(payload)
     assert payload["query_id"] == "query-needs-imdb"
     assert payload["snapshot_status"] == "keyword_unresolved"
@@ -425,29 +589,22 @@ def test_get_query_snapshot_endpoint_returns_saved_snapshot(monkeypatch, tmp_pat
     assert payload["snapshots"][0]["results"][0]["title"] == "The.Hitch-Hiker.1953.1080p.WEB-DL.H.264-GRP"
 
 
-def test_handle_keyword_passthrough_preserves_premium_quality_request(monkeypatch, tmp_path):
+def test_handle_keyword_with_quality_terms_still_requires_title_confirmation(monkeypatch, tmp_path):
     async def fake_candidates(query, settings, *, limit=5):
         return [_candidate("The Hitch-Hiker", imdb_id="tt0045877", year=1953)]
 
-    async def fake_search_prowlarr(request, settings):
-        # Premium intent in the keyword still widens the categories on the resolved search.
-        assert request.query == "tt0045877"
-        assert request.categories == [2000]
-        return [_result("The.Hitch-Hiker.1953.2160p.UHD.BluRay.REMUX.H.265-GRP", seeders=12, link_suffix="remux")]
-
-    async def fake_add_download(download_link, settings, *, save_path=None, requester_id=None):
-        return None
+    async def unexpected_search_prowlarr(request, settings):
+        raise AssertionError("A keyword candidate must be confirmed before release search")
 
     monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", fake_candidates)
-    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", fake_search_prowlarr)
-    monkeypatch.setattr("mpilot.api.handle.add_download_to_qbittorrent", fake_add_download)
+    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", unexpected_search_prowlarr)
     monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
 
     client = TestClient(app)
     response = client.post("/handle", json={"user_message": "The Hitch-Hiker 4K Remux"})
 
     assert response.status_code == 200
-    assert response.json()["action"] == "auto_download"
+    assert response.json()["action"] == "choose_title"
 
 
 def test_handle_imdb_metadata_scopes_movie_search_before_prowlarr(monkeypatch, tmp_path):
@@ -572,6 +729,8 @@ def test_handle_imdb_id_auto_downloads_best_movie_to_movie_path(monkeypatch, tmp
     payload = response.json()
     assert payload["status"] == "success"
     assert payload["action"] == "auto_download"
+    assert payload["message_key"] == "download_started"
+    assert payload["message_params"]["title"] == "The Hitch-Hiker (1953)"
     assert payload["imdb_id"] == "tt0045877"
     assert payload["media_type"] == "movie"
     assert payload["title"] == "The Hitch-Hiker (1953)"
@@ -615,9 +774,7 @@ def test_handle_imdb_id_auto_downloads_4k_movie_to_4k_movie_path(monkeypatch, tm
     }
 
 
-def test_handle_imdb_id_auto_downloads_tv_to_tv_path(monkeypatch, tmp_path):
-    queued: dict[str, str] = {}
-
+def test_handle_imdb_id_for_tv_requires_identity_confirmation_before_season(monkeypatch, tmp_path):
     async def tv_metadata(imdb_id, settings):
         return {
             "imdb_id": imdb_id,
@@ -627,30 +784,25 @@ def test_handle_imdb_id_auto_downloads_tv_to_tv_path(monkeypatch, tmp_path):
             "metadata_source": "wikidata",
         }
 
-    async def fake_search_prowlarr(request, settings):
-        assert request.query == "tt0017925"
-        assert request.categories == [5040]
-        assert request.media_type == "tv"
-        return [_result("Example.Show.S03.1080p.AMZN.WEB-DL.H.264-GRP", seeders=50, link_suffix="tv")]
-
-    async def fake_add_download(download_link, settings, *, save_path=None, requester_id=None):
-        queued["download_link"] = download_link
-        queued["save_path"] = save_path
+    async def unexpected_search_prowlarr(request, settings):
+        raise AssertionError("TV releases must not be searched before the user chooses a season")
 
     monkeypatch.setattr("mpilot.api.handle.resolve_imdb_metadata", tv_metadata)
-    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", fake_search_prowlarr)
-    monkeypatch.setattr("mpilot.api.handle.add_download_to_qbittorrent", fake_add_download)
+    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", unexpected_search_prowlarr)
     monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
 
     client = TestClient(app)
     response = client.post("/handle", json={"user_message": "tt0017925"})
 
     assert response.status_code == 200
-    assert response.json()["action"] == "auto_download"
-    assert queued == {
-        "download_link": "https://example.test/tv.torrent",
-        "save_path": "/downloads/tv/Example Show",
-    }
+    payload = response.json()
+    assert payload["action"] == "confirm_tv"
+    assert payload["message_key"] == "tv_identity_confirmation_required"
+    assert payload["content_scope"] == "series"
+    assert payload["media_type"] == "tv"
+    snapshot = QuerySnapshotStore(str(tmp_path)).read(payload["query_id"])
+    assert snapshot.status == "tv_identity_confirmation_required"
+    assert snapshot.request["canonical_title"] == "Example Show"
 
 
 def test_handle_imdb_id_save_path_override_takes_precedence(monkeypatch, tmp_path):
@@ -727,7 +879,7 @@ def test_handle_imdb_id_auto_download_message_uses_selected_seeders_not_transien
 
 
 def test_auto_download_message_keeps_existing_download_copy_short():
-    message = _auto_download_message(
+    message = auto_download_message(
         "Within Our Gates (1920)",
         1,
         already_downloading=True,
@@ -737,7 +889,7 @@ def test_auto_download_message_keeps_existing_download_copy_short():
 
 
 def test_auto_download_message_omits_seeder_count_when_unknown():
-    message = _auto_download_message("Within Our Gates (1920)", None)
+    message = auto_download_message("Within Our Gates (1920)", None)
 
     assert message == "Within Our Gates (1920) is now downloading. You can ask for a status update any time."
 
@@ -791,7 +943,7 @@ def test_handle_imdb_id_uses_torrent_metadata_title_for_auto_selection(monkeypat
         queued["save_path"] = save_path
 
     monkeypatch.setattr("mpilot.api.handle.search_prowlarr", fake_search_prowlarr)
-    monkeypatch.setattr("mpilot.api.handle._get_torrent_metadata_title", fake_torrent_metadata_title, raising=False)
+    monkeypatch.setattr("mpilot.api.result_selection.get_torrent_metadata_title", fake_torrent_metadata_title)
     monkeypatch.setattr("mpilot.api.handle.add_download_to_qbittorrent", fake_add_download)
     monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
 
@@ -817,10 +969,10 @@ def test_verified_auto_selection_checks_initial_metadata_batch_concurrently(monk
             return "The.Hitch-Hiker.1953.1080p.WEBRip.H.264-BAD"
         return result.title
 
-    monkeypatch.setattr("mpilot.api.handle._get_torrent_metadata_title", fake_torrent_metadata_title, raising=False)
+    monkeypatch.setattr("mpilot.api.result_selection.get_torrent_metadata_title", fake_torrent_metadata_title)
 
     selected = asyncio.run(
-        _select_best_verified_result(
+        select_best_verified_result(
             [
                 _result("The.Hitch-Hiker.1953.1080p.WEB-DL.H.264-BAD", seeders=500, link_suffix="bad"),
                 _result("The.Hitch-Hiker.1953.1080p.WEB-DL.H.264-GOOD", seeders=50, link_suffix="good"),
@@ -882,6 +1034,7 @@ def test_handle_imdb_id_returns_existing_matching_download_without_readding(monk
     assert payload["title"] == "The Hitch-Hiker (1953)"
     assert payload["quality"] == "1080p WEB-DL H.264"
     assert payload["snapshot_status"] == "already_in_qbittorrent"
+    assert payload["message_key"] == "download_already_active"
     assert search_queries == ["tt0045877"]
     assert tagged == [("abcdef", "telegram:123456789")]
 
@@ -1011,24 +1164,11 @@ def test_handle_keyword_choose_title_label_falls_back_to_title_without_year(monk
     assert payload["candidates"][1]["label"] == "🎬 Another Match (2011)"
 
 
-def test_handle_imdb_id_returns_manual_list_when_no_result_meets_seed_threshold(monkeypatch, tmp_path):
-    async def fake_search_prowlarr(request, settings):
-        assert request.identifier is None
-        assert request.categories == [5040]
-        if request.query == "tt0017925":
-            return [
-                _result("Example.Show.S03.1080p.AMZN.WEB-DL.H.264-GRP", seeders=4, link_suffix="low"),
-                _result("Example.Show.S03.720p.WEB-DL.H.264-GRP", seeders=3, link_suffix="lower"),
-            ]
-        if request.query == "Example Show S03":
-            return []
-        raise AssertionError(f"unexpected query: {request.query}")
+def test_handle_tv_never_applies_movie_style_auto_threshold_before_confirmation(monkeypatch, tmp_path):
+    async def unexpected_search_prowlarr(request, settings):
+        raise AssertionError("TV releases must not be ranked before season selection")
 
-    async def fail_if_downloaded(download_link, settings, *, save_path=None):
-        raise AssertionError("download should not be queued")
-
-    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", fake_search_prowlarr)
-    monkeypatch.setattr("mpilot.api.handle.add_download_to_qbittorrent", fail_if_downloaded)
+    monkeypatch.setattr("mpilot.api.handle.search_prowlarr", unexpected_search_prowlarr)
     monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: _settings(tmp_path))
 
     client = TestClient(app)
@@ -1036,12 +1176,10 @@ def test_handle_imdb_id_returns_manual_list_when_no_result_meets_seed_threshold(
 
     assert response.status_code == 200
     payload = response.json()
-    assert payload["status"] == "not_found"
-    assert payload["action"] == "show_results"
-    assert payload["message"] == "No suitable auto-download found. Here are the top results, please reply with the number:"
+    assert payload["status"] == "success"
+    assert payload["action"] == "confirm_tv"
+    assert payload["message_key"] == "tv_identity_confirmation_required"
     _assert_english_message(payload)
-    assert len(payload["results"]) == 1
-    assert payload["results"][0]["title"] == "Example.Show.S03.1080p.AMZN.WEB-DL.H.264-GRP"
 
 
 def _settings_with_prefs(tmp_path, **overrides):
@@ -1082,6 +1220,9 @@ def test_handle_mode_manual_skips_auto_download_and_returns_ranked_results(monke
     assert response.status_code == 200
     payload = response.json()
     assert payload["action"] == "show_results"
+    assert payload["message_key"] == "release_choices"
+    assert payload["media_title"] == "The Hitch-Hiker"
+    assert payload["media_year"] == 1953
     assert "called" not in queued
     assert payload["results"][0]["title"] == "The.Hitch-Hiker.1953.1080p.WEB-DL.H.264-GRP"
     assert len(payload["results"]) == 2
@@ -1169,7 +1310,7 @@ def test_handle_mode_manual_prefers_direct_peer_links_and_skips_unavailable_http
     settings.prowlarr_url = "http://prowlarr.test"
     settings.prowlarr_api_key = "secret"
     monkeypatch.setattr("mpilot.api.handle.search_prowlarr", fake_search_prowlarr)
-    monkeypatch.setattr("mpilot.api.handle._is_download_source_available", fake_source_available)
+    monkeypatch.setattr("mpilot.api.result_selection.is_download_source_available", fake_source_available)
     monkeypatch.setattr("mpilot.api.handle.get_settings", lambda: settings)
 
     response = TestClient(app).post("/handle", json={"user_message": "tt0045877"})
@@ -1220,6 +1361,8 @@ def test_handle_mode_confirm_returns_top_pick_with_alternatives_no_download(monk
     assert response.status_code == 200
     payload = response.json()
     assert payload["action"] == "confirm"
+    assert payload["message_key"] == "download_confirmation_required"
+    assert payload["message_params"] == {"title": "The Hitch-Hiker (1953)", "quality": "1080p WEB-DL H.264"}
     assert "called" not in queued
     assert "acquisition_download" in payload["message"]
     assert "qbitlarr_download" not in payload["message"]
@@ -1287,10 +1430,6 @@ def test_low_resolution_filter_overrides_720p_preference(monkeypatch, tmp_path):
             _result("The.Hitch-Hiker.1953.1080p.WEB-DL.H.264-GRP", seeders=80, link_suffix="1080"),
         ]
 
-    async def fake_candidates(query, settings, *, limit=5):
-        return [_candidate("The Hitch-Hiker", imdb_id="tt0045877", year=1953)]
-
-    monkeypatch.setattr("mpilot.api.handle.search_movie_candidates", fake_candidates)
     monkeypatch.setattr("mpilot.api.handle.search_prowlarr", fake_search_prowlarr)
     monkeypatch.setattr(
         "mpilot.api.handle.get_settings",
@@ -1298,7 +1437,7 @@ def test_low_resolution_filter_overrides_720p_preference(monkeypatch, tmp_path):
     )
 
     client = TestClient(app)
-    response = client.post("/handle", json={"user_message": "The Hitch-Hiker"})
+    response = client.post("/handle", json={"user_message": "tt0045877"})
 
     assert response.status_code == 200
     payload = response.json()
@@ -1535,10 +1674,10 @@ def test_handle_imdb_show_results_defaults_to_four_choices_for_stock_hermes(monk
     assert len(payload["results"]) == 4
     assert len(payload["choice_buttons"]) == 4
     assert payload["choice_buttons"] == [
-        {"index": 1, "text": "1", "value": "1"},
-        {"index": 2, "text": "2", "value": "2"},
-        {"index": 3, "text": "3", "value": "3"},
-        {"index": 4, "text": "4", "value": "4"},
+        {"index": 1, "text": "1", "value": "1", "query_id": payload["query_id"], "snapshot_version": payload["snapshot_version"]},
+        {"index": 2, "text": "2", "value": "2", "query_id": payload["query_id"], "snapshot_version": payload["snapshot_version"]},
+        {"index": 3, "text": "3", "value": "3", "query_id": payload["query_id"], "snapshot_version": payload["snapshot_version"]},
+        {"index": 4, "text": "4", "value": "4", "query_id": payload["query_id"], "snapshot_version": payload["snapshot_version"]},
     ]
     assert payload["ui_hints"] == {
         "choice_style": "hermes-default",
@@ -1577,7 +1716,7 @@ def test_handle_imdb_show_results_can_return_five_choices_for_custom_telegram_ri
     assert payload["action"] == "show_results"
     assert len(payload["results"]) == 5
     assert len(payload["choice_buttons"]) == 5
-    assert payload["choice_buttons"][-1] == {"index": 5, "text": "5", "value": "5"}
+    assert payload["choice_buttons"][-1] == {"index": 5, "text": "5", "value": "5", "query_id": payload["query_id"], "snapshot_version": payload["snapshot_version"]}
     assert payload["ui_hints"] == {
         "choice_style": "telegram-rich",
         "recommended_button_layout": "inline-row",
@@ -1725,6 +1864,7 @@ def test_download_response_includes_prerendered_status(monkeypatch, tmp_path):
 
     assert response.status_code == 200
     payload = response.json()
+    assert payload["message_key"] == "download_queued"
     rendered = payload["rendered_status"]
     assert rendered is not None
     assert "🟩" in rendered or "⬜" in rendered  # 10-cell emoji bar

@@ -4,7 +4,7 @@ import posixpath
 import re
 
 from mpilot.acquisition.config import Settings
-from mpilot.acquisition.domain.quality import MediaType, clean_display_title, parse_quality
+from mpilot.acquisition.domain.quality import MediaType, clean_display_title
 
 
 DEFAULT_ALLOWED_SAVE_PATHS = (
@@ -37,9 +37,19 @@ def default_save_path_for_title(
             getattr(settings, "qbitlarr_save_path_tv", DEFAULT_ALLOWED_SAVE_PATHS[2]),
             _tv_show_folder_name(title),
         )
-    if parse_quality(title).resolution == "2160p":
+    if is_explicit_4k_release(title):
         return getattr(settings, "qbitlarr_save_path_movie_4k", DEFAULT_ALLOWED_SAVE_PATHS[1])
     return getattr(settings, "qbitlarr_save_path_movie", DEFAULT_ALLOWED_SAVE_PATHS[0])
+
+
+def is_explicit_4k_release(title: str) -> bool:
+    """Use the selected release's resolution, not requests or UHD source labels."""
+    normalized = re.sub(r"[._]+", " ", title)
+    heights = set(re.findall(r"\b(\d{3,4})\s*[pi]\b", normalized, re.IGNORECASE))
+    if heights:
+        # Conflicting/other output dimensions are not an unambiguous 4K release.
+        return heights == {"2160"}
+    return bool(re.search(r"\b4k\b", normalized, re.IGNORECASE))
 
 
 def _allowed_save_paths(settings: Settings) -> list[str]:
@@ -49,6 +59,9 @@ def _allowed_save_paths(settings: Settings) -> list[str]:
         getattr(settings, "qbitlarr_save_path_tv", DEFAULT_ALLOWED_SAVE_PATHS[2]),
     ]
     configured.extend(getattr(settings, "qbitlarr_extra_save_paths", None) or [])
+    if getattr(settings, "lgbt_movie_path", None):
+        configured.extend([settings.lgbt_movie_path, getattr(settings, "movie_review_path", None)])
+        configured.append(getattr(settings, "french_movie_path", None))
     return configured
 
 

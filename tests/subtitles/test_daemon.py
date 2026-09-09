@@ -4,7 +4,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from mpilot.daemon import acquire_daemon_lock, release_daemon_lock, run_daemon, run_daemon_once
 from mpilot.daemon.cli import main as daemon_main
@@ -30,6 +30,13 @@ class FailingAcquisitionNotifier:
 
 
 class DaemonTests(unittest.TestCase):
+    def setUp(self):
+        # Never inspect real subscriptions or send notifications from a unit test.
+        patcher = patch("mpilot.daemon.ResourceAvailabilityNotifier.from_env")
+        self.resource_notifier = patcher.start().return_value
+        self.resource_notifier.poll_once = AsyncMock(return_value={"checked": 0})
+        self.addCleanup(patcher.stop)
+
     def test_daemon_cli_returns_failure_for_partial_failure(self):
         with patch("mpilot.daemon.cli.run_daemon", return_value={"status": "partial_failure", "errors": []}):
             self.assertEqual(daemon_main(["--once"]), 1)

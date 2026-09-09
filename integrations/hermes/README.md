@@ -1,0 +1,54 @@
+# Hermes qbot compatibility
+
+Keep qbot customizations in the selected Hermes profile's `plugins/` directory.
+Hermes loads their `register(ctx)` entrypoints on startup. Updating the Hermes
+checkout does not require copying old core files back into it.
+
+Run the offline probe using the installed Hermes Python environment:
+
+```sh
+"$HERMES_ROOT/venv/bin/python" -B integrations/hermes/check_compatibility.py \
+  --hermes-root "$HERMES_ROOT" --profile-home "$QBOT_PROFILE_HOME"
+```
+
+Both paths are explicit. The profile must contain `qbot-download-controls` and
+`qbot-requester-guard`. The probe uses the installed host's actual clarify tool,
+including argument normalization, checks the guard's matching rules, captures
+plugin registration, and verifies custom button rendering and callback dispatch.
+It requires Hermes's existing dependencies, not pytest or a package installation.
+
+Imports run with an empty temporary Hermes home, isolated environment, disabled
+bytecode writes, and outbound socket connections blocked. The live profile's
+configuration and pairing store are not loaded; Telegram sends are mocked. Only
+plugin source is loaded from the selected profile. A successful result is an
+offline compatibility check, not evidence that a live Telegram delivery works.
+
+The qbot profile plugin's registered Telegram adapter factory runs an adjacent
+copy of this probe with the current Hermes interpreter before creating the
+adapter. A failed check raises an explicit compatibility error; the registered
+adapter is not replaced with Hermes's default UI. Keep the probe beside the
+profile plugin as `check_compatibility.py`. The factory invokes it with
+`--hermes-root` and `--profile-home` inferred from the installed packages and
+plugin location, with a bounded timeout. The probe sets
+`MPILOT_HERMES_COMPAT_PROBE=1` only in its isolated child environment to avoid
+recursing through that factory during its own registration check. This is a
+recursion guard, not a security boundary.
+
+Every gateway start recreates the adapter, so the probe also runs after an update
+and restart. No extra scheduled job, post-update source patch, or modified
+LaunchAgent is required. Hermes's ordinary start/install commands can regenerate
+service launch arguments; putting the check inside the profile plugin avoids
+that reset path. Changes take effect after restarting the gateway; updating
+files cannot replace modules already loaded in a running process.
+
+On incompatibility, preserve the plugin and repair only the failed host contract.
+Do not copy old files into the upstream checkout or silently bypass the guard.
+Inspect the gateway's compatibility error and run the command above to reproduce
+it without contacting Telegram. A failed check can keep qbot's Telegram adapter
+offline until repaired; other profiles are unaffected. Logs report the failure;
+this mechanism does not send an out-of-band administrator alert.
+
+When changing this probe, install the tested copy into the profile plugin and
+verify its hash. Profile-specific code and secrets remain outside this public
+repository. The probe does not claim that every private Hermes dependency is
+covered: maintain its cases when new integration dependencies are introduced.

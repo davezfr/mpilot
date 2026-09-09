@@ -776,10 +776,9 @@ class MediaWorkflowRuntime:
                     raise
                 self._lock_handle = handle
             self._lock_depth += 1
-        try:
-            yield
-        finally:
-            with self._thread_lock:
+            try:
+                yield
+            finally:
                 self._lock_depth -= 1
                 if self._lock_depth == 0:
                     handle = self._lock_handle

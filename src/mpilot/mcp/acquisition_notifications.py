@@ -440,7 +440,8 @@ class DownloadCompletionNotifier:
 
         completed = _download_complete(status)
         message_id = _tracking_string(tracking, "message_id")
-        if completed and not message_id:
+        library_button = _library_control_button(watch)
+        if completed and not message_id and library_button is None:
             return
         buttons: list[dict[str, str]] = []
 
@@ -459,6 +460,9 @@ class DownloadCompletionNotifier:
             rendered = render_download_status_payload(status)
             message = rendered["message"]
             buttons = rendered["buttons"]
+
+        if library_button is not None:
+            buttons.append(library_button)
 
         if message == tracking.get("last_message") and not completed and not expired:
             return
@@ -824,7 +828,27 @@ def _progress_timeout_message(watch: dict[str, Any]) -> str | None:
     value = metadata.get("progress_timeout_message") or acquisition_env_first("QBITLARR_PROGRESS_TIMEOUT_MESSAGE")
     if isinstance(value, str) and value.strip():
         return value.strip()
+    language = _notification_language(watch)
+    if language == "zh":
+        return "仍在下载。需要刷新时请再次询问状态；下载完成后仍会通知你。"
+    if language == "fr":
+        return "Le téléchargement continue. Redemande le statut pour actualiser ; tu seras toujours prévenu à la fin."
     return None
+
+
+def _library_control_button(watch: dict[str, Any]) -> dict[str, str] | None:
+    info_hash = watch.get("info_hash")
+    if _metadata_string(watch, "library_controls") != "enabled" or not _valid_library_control_hash(info_hash):
+        return None
+    return {"text": "↪️ 📁", "callback_data": f"dl:{str(info_hash).strip()}:library"}
+
+
+def _valid_library_control_hash(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value.strip()) <= 40
+        and all(character in "0123456789abcdefABCDEF" for character in value.strip())
+    )
 
 
 def _progress_status_key(info_hash: str) -> str:
@@ -865,7 +889,13 @@ def _completion_message(watch: dict[str, Any], status: dict[str, Any]) -> str:
     imdb_id = _metadata_string(watch, "imdb_id")
     followup_message = _metadata_string(watch, "completion_followup_message")
     title_part = f"{title} ({imdb_id})" if imdb_id else title
-    lines = [f"Download complete: {title_part}"]
+    language = _notification_language(watch)
+    if language == "zh":
+        lines = [f"下载完成：{title_part}"]
+    elif language == "fr":
+        lines = [f"Téléchargement terminé : {title_part}"]
+    else:
+        lines = [f"Download complete: {title_part}"]
     if followup_message:
         lines.append(followup_message)
     return "\n".join(lines)
@@ -880,6 +910,11 @@ def _abandoned_message(watch: dict[str, Any]) -> str:
     title = str(watch.get("title") or watch["info_hash"]).strip()
     imdb_id = _metadata_string(watch, "imdb_id")
     suffix = f" ({imdb_id})" if imdb_id else ""
+    language = _notification_language(watch)
+    if language == "zh":
+        return f"下载状态跟踪已停止：{title}{suffix}\n多次尝试后仍无法确认这个任务的状态。"
+    if language == "fr":
+        return f"Suivi du téléchargement arrêté : {title}{suffix}\nLe statut n'a pas pu être vérifié après plusieurs tentatives."
     return f"Download tracking stopped: {title}{suffix}\nI couldn't verify this torrent status after repeated attempts."
 
 
@@ -887,6 +922,15 @@ def _completion_hook_failed_message(watch: dict[str, Any], status: dict[str, Any
     title = str(watch.get("title") or status.get("name") or watch["info_hash"]).strip()
     imdb_id = _metadata_string(watch, "imdb_id")
     suffix = f" ({imdb_id})" if imdb_id else ""
+    language = _notification_language(watch)
+    if language == "zh":
+        return f"下载完成：{title}{suffix}\n后续流程多次尝试后仍无法启动。\n最后错误：{error}"
+    if language == "fr":
+        return (
+            f"Téléchargement terminé : {title}{suffix}\n"
+            "Le traitement suivant n'a pas pu démarrer après plusieurs tentatives.\n"
+            f"Dernière erreur : {error}"
+        )
     return (
         f"Download complete: {title}{suffix}\n"
         "I couldn't start the follow-up workflow after repeated attempts.\n"
@@ -898,10 +942,27 @@ def _removed_message(watch: dict[str, Any]) -> str:
     title = str(watch.get("title") or watch["info_hash"]).strip()
     imdb_id = _metadata_string(watch, "imdb_id")
     suffix = f" ({imdb_id})" if imdb_id else ""
+    language = _notification_language(watch)
+    if language == "zh":
+        return f"下载任务已移除：{title}{suffix}\n它在完成前已从 qBittorrent 删除，可能由管理员操作。"
+    if language == "fr":
+        return (
+            f"Tâche de téléchargement supprimée : {title}{suffix}\n"
+            "Elle a été supprimée de qBittorrent avant la fin, peut-être par un administrateur."
+        )
     return (
         f"Download task removed: {title}{suffix}\n"
         "It was deleted from qBittorrent before it finished, possibly by an administrator."
     )
+
+
+def _notification_language(watch: dict[str, Any]) -> str:
+    language = (_metadata_string(watch, "notification_language") or "").casefold()
+    if language.startswith("zh") or language in {"chinese", "cn"}:
+        return "zh"
+    if language.startswith("fr") or language == "french":
+        return "fr"
+    return "en"
 
 
 def _download_was_removed(error: Exception) -> bool:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -33,6 +34,10 @@ class Settings:
     qbit_username: str
     qbit_password: str
     request_timeout_seconds: float = 30.0
+    metadata_cache_ttl_seconds: float = 3600.0
+    metadata_cache_capacity: int = 256
+    season_cache_ttl_seconds: float = 300.0
+    season_cache_capacity: int = 128
     query_snapshot_dir: str = "data/query-snapshots"
     prowlarr_imdb_native_indexer_ids: list[int] | None = None
     prowlarr_imdb_keyword_indexer_ids: list[int] | None = None
@@ -43,6 +48,9 @@ class Settings:
     qbitlarr_save_path_movie_4k: str = "/downloads/movies-4k"
     qbitlarr_save_path_tv: str = "/downloads/tv"
     qbitlarr_extra_save_paths: list[str] | None = None
+    lgbt_movie_path: str | None = None
+    french_movie_path: str | None = None
+    movie_review_path: str | None = None
     prefer_resolution: str = DEFAULT_PREFER_RESOLUTION
     prefer_source: str = DEFAULT_PREFER_SOURCE
     prefer_codec: str = DEFAULT_PREFER_CODEC
@@ -59,8 +67,27 @@ class Settings:
     cleanup_interval_seconds: int = 21_600
     cleanup_include_legacy_requester_tags: bool = True
     query_snapshot_retention_seconds: int = 604_800
+    plex_naming_enabled: bool = True
+    plex_naming_interval_seconds: int = 15
+    plex_rename_store_path: str = "data/plex-renames.json"
 
     def __post_init__(self) -> None:
+        if self.lgbt_movie_path:
+            from mpilot.acquisition.services.movie_library import validate_library_paths
+
+            validate_library_paths(self)
+        for name, value in (
+            ("metadata_cache_ttl_seconds", self.metadata_cache_ttl_seconds),
+            ("season_cache_ttl_seconds", self.season_cache_ttl_seconds),
+        ):
+            if not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value < 0:
+                raise ConfigurationError(f"{name} must be a finite non-negative number")
+        for name, value in (
+            ("metadata_cache_capacity", self.metadata_cache_capacity),
+            ("season_cache_capacity", self.season_cache_capacity),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ConfigurationError(f"{name} must be a non-negative integer")
         groups = {
             "native": set(self.prowlarr_imdb_native_indexer_ids or []),
             "keyword": set(self.prowlarr_imdb_keyword_indexer_ids or []),
@@ -107,6 +134,30 @@ class Settings:
             qbit_username=_required_env("QBIT_USERNAME"),
             qbit_password=_required_env("QBIT_PASSWORD"),
             request_timeout_seconds=float(_env_with_default("REQUEST_TIMEOUT_SECONDS", "30")),
+            metadata_cache_ttl_seconds=_nonnegative_float_env(
+                "QBITLARR_IMDB_METADATA_CACHE_TTL_SECONDS",
+                default=3600.0,
+                aliases=("QBITLARR_METADATA_CACHE_TTL_SECONDS",),
+            ),
+            metadata_cache_capacity=_bounded_int_env(
+                "QBITLARR_IMDB_METADATA_CACHE_MAX_ENTRIES",
+                default=256,
+                minimum=0,
+                maximum=100_000,
+                aliases=("QBITLARR_METADATA_CACHE_CAPACITY",),
+            ),
+            season_cache_ttl_seconds=_nonnegative_float_env(
+                "QBITLARR_IMDB_SEASONS_CACHE_TTL_SECONDS",
+                default=300.0,
+                aliases=("QBITLARR_SEASON_CACHE_TTL_SECONDS",),
+            ),
+            season_cache_capacity=_bounded_int_env(
+                "QBITLARR_IMDB_SEASONS_CACHE_MAX_ENTRIES",
+                default=128,
+                minimum=0,
+                maximum=100_000,
+                aliases=("QBITLARR_SEASON_CACHE_CAPACITY",),
+            ),
             query_snapshot_dir=_env_with_default("QBITLARR_QUERY_SNAPSHOT_DIR", "data/query-snapshots"),
             prowlarr_imdb_native_indexer_ids=_optional_int_list("PROWLARR_IMDB_NATIVE_INDEXER_IDS"),
             prowlarr_imdb_keyword_indexer_ids=_optional_int_list("PROWLARR_IMDB_KEYWORD_INDEXER_IDS"),
@@ -117,6 +168,9 @@ class Settings:
             qbitlarr_save_path_movie_4k=_env_with_default("QBITLARR_SAVE_PATH_MOVIE_4K", "/downloads/movies-4k"),
             qbitlarr_save_path_tv=_env_with_default("QBITLARR_SAVE_PATH_TV", "/downloads/tv"),
             qbitlarr_extra_save_paths=_optional_str_list("QBITLARR_EXTRA_SAVE_PATHS"),
+            lgbt_movie_path=_optional_str_env("MPILOT_LGBT_MOVIE_PATH"),
+            french_movie_path=_optional_str_env("MPILOT_FRENCH_MOVIE_PATH"),
+            movie_review_path=_optional_str_env("MPILOT_MOVIE_REVIEW_PATH"),
             prefer_resolution=_env_with_default("QBITLARR_PREFER_RESOLUTION", DEFAULT_PREFER_RESOLUTION),
             prefer_source=_env_with_default("QBITLARR_PREFER_SOURCE", DEFAULT_PREFER_SOURCE),
             prefer_codec=_env_with_default("QBITLARR_PREFER_CODEC", DEFAULT_PREFER_CODEC),
@@ -145,6 +199,17 @@ class Settings:
                 default=604_800,
             )
             or 604_800,
+            plex_naming_enabled=_env_bool("QBITLARR_PLEX_NAMING_ENABLED", True),
+            plex_naming_interval_seconds=_bounded_int_env(
+                "QBITLARR_PLEX_NAMING_INTERVAL_SECONDS",
+                default=15,
+                minimum=5,
+                maximum=3600,
+            ),
+            plex_rename_store_path=_env_with_default(
+                "QBITLARR_PLEX_RENAME_STORE_PATH",
+                "data/plex-renames.json",
+            ),
         )
 
 
@@ -198,8 +263,13 @@ def _optional_float_env(name: str, *, default: float | None = None) -> float | N
     return float(value.strip())
 
 
-def _optional_int_env(name: str, *, default: int | None = None) -> int | None:
-    value = env_first(name)
+def _optional_int_env(
+    name: str,
+    *,
+    default: int | None = None,
+    aliases: tuple[str, ...] = (),
+) -> int | None:
+    value = env_first(name, *aliases)
     if value is None:
         return default
     if not value.strip():
@@ -207,13 +277,33 @@ def _optional_int_env(name: str, *, default: int | None = None) -> int | None:
     return int(value.strip())
 
 
-def _bounded_int_env(name: str, *, default: int, minimum: int, maximum: int) -> int:
-    value = _optional_int_env(name, default=default)
+def _bounded_int_env(
+    name: str,
+    *,
+    default: int,
+    minimum: int,
+    maximum: int,
+    aliases: tuple[str, ...] = (),
+) -> int:
+    value = _optional_int_env(name, default=default, aliases=aliases)
     if value is None:
         value = default
     if value < minimum or value > maximum:
         raise ConfigurationError(f"{name} must be between {minimum} and {maximum}")
     return value
+
+
+def _nonnegative_float_env(name: str, *, default: float, aliases: tuple[str, ...] = ()) -> float:
+    value = env_first(name, *aliases)
+    if value is None or not value.strip():
+        return default
+    try:
+        parsed = float(value.strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be a finite non-negative number") from exc
+    if not math.isfinite(parsed) or parsed < 0:
+        raise ConfigurationError(f"{name} must be a finite non-negative number")
+    return parsed
 
 
 def _choice_style_env(name: str, default: str) -> str:

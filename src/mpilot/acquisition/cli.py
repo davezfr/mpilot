@@ -38,8 +38,15 @@ def build_parser(prog: str = "mpilot acquisition") -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    handle_parser = subparsers.add_parser("handle", help="Handle a natural-language, IMDb, or title request.")
-    handle_parser.add_argument("user_message", nargs="+", help="Request text, IMDb ID, IMDb URL, or title.")
+    handle_parser = subparsers.add_parser(
+        "handle",
+        help="Handle a natural-language, IMDb, Plex share, or title request.",
+    )
+    handle_parser.add_argument(
+        "user_message",
+        nargs="+",
+        help="Request text, IMDb ID/URL, public Plex share/watch URL, or title.",
+    )
     handle_parser.add_argument("--mode", choices=["auto", "manual", "confirm"], help="Override the default output mode.")
     handle_parser.add_argument("--save-path", help="Optional qBittorrent save path override.")
     handle_parser.add_argument("--user-id", help="Optional caller identifier for logs.")
@@ -52,7 +59,9 @@ def build_parser(prog: str = "mpilot acquisition") -> argparse.ArgumentParser:
     search_parser.add_argument("--indexer-id", type=int, action="append", dest="indexer_ids", help="Prowlarr indexer ID. Repeat for multiple indexers.")
 
     download_parser = subparsers.add_parser("download", help="Queue a known download link.")
-    download_parser.add_argument("download_link", help="Magnet, http(s), or bc download link.")
+    download_parser.add_argument("download_link", nargs="?", help="Magnet, http(s), or bc download link.")
+    download_parser.add_argument("--result-index", type=int, help="One-based displayed result index; requires query ID and snapshot version.")
+    download_parser.add_argument("--snapshot-version", type=int, help="Version from the displayed search response.")
     download_parser.add_argument("--save-path", help="Optional qBittorrent save path override. Defaults to MPilot's inferred media path.")
     download_parser.add_argument("--query-id", help="Optional acquisition_handle query ID to preserve manual-result save-path context.")
     download_parser.add_argument("--user-id", help="Optional requester identifier used for torrent tagging.")
@@ -104,13 +113,25 @@ def main(
     client = client_factory(args)
 
     try:
-        asyncio.run(_run_command(args, client, stdout))
+        asyncio.run(_run_command_with_http_scope(args, client, stdout))
     except AcquisitionApiError as exc:
         print(str(exc), file=stderr)
         return 1
     except KeyboardInterrupt:
         return 130
     return 0
+
+
+async def _run_command_with_http_scope(
+    args: argparse.Namespace,
+    client: AcquisitionApiClient,
+    stdout: TextIO,
+) -> None:
+    """Run one CLI command and close its shared transport pool afterwards."""
+    from mpilot.acquisition.http import http_client_pool_lifespan
+
+    async with http_client_pool_lifespan():
+        await _run_command(args, client, stdout)
 
 
 async def _run_command(args: argparse.Namespace, client: AcquisitionApiClient, stdout: TextIO) -> None:
@@ -145,6 +166,8 @@ async def _run_command(args: argparse.Namespace, client: AcquisitionApiClient, s
         _write_json(
             await client.download(
                 args.download_link,
+                **({"result_index": args.result_index} if args.result_index is not None else {}),
+                **({"snapshot_version": args.snapshot_version} if args.snapshot_version is not None else {}),
                 save_path=args.save_path,
                 query_id=args.query_id,
                 user_id=args.user_id,

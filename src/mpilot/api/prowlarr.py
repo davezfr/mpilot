@@ -8,6 +8,7 @@ from mpilot.acquisition.config import get_settings
 from mpilot.acquisition.exceptions import ConfigurationError, UpstreamServiceError
 from mpilot.acquisition.models import ProwlarrIndexer
 from mpilot.acquisition.services.prowlarr import list_prowlarr_indexers
+from mpilot.acquisition.services.telemetry import search_phase, track_search_request
 
 
 logger = logging.getLogger("mpilot.acquisition.api.prowlarr-indexers")
@@ -21,10 +22,12 @@ router = APIRouter()
     summary="List configured Prowlarr indexers",
     tags=["acquisition"],
 )
+@track_search_request("prowlarr_indexers")
 async def prowlarr_indexers() -> list[ProwlarrIndexer]:
     try:
         settings = get_settings()
-        return await list_prowlarr_indexers(settings)
+        with search_phase("indexer"):
+            return await list_prowlarr_indexers(settings)
     except ConfigurationError as exc:
         logger.error("Configuration error: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc)) from exc

@@ -307,6 +307,36 @@ def test_notifier_appends_completion_followup_message(tmp_path):
     ]
 
 
+def test_notifier_uses_agent_selected_conversation_language(tmp_path):
+    sent: list[tuple[str, str]] = []
+    store = DownloadWatchStore(tmp_path / "watches.json")
+    client = FakeClient(
+        {
+            "abcdef": {
+                "name": "Example.Movie.2026.1080p.WEB-DL.H.264-GRP",
+                "state": "uploading",
+                "progress": 1.0,
+                "hash": "abcdef",
+            }
+        }
+    )
+
+    async def fake_send(target, message):
+        sent.append((target, message))
+
+    store.upsert_watch(
+        info_hash="abcdef",
+        title="Example Movie",
+        notification_target="telegram:12345",
+        metadata={"imdb_id": "tt1234567", "notification_language": "zh-CN"},
+    )
+    notifier = DownloadCompletionNotifier(store=store, client=client, send_message=fake_send)
+
+    asyncio.run(notifier.poll_once())
+
+    assert sent == [("telegram:12345", "下载完成：Example Movie (tt1234567)")]
+
+
 def test_notifier_sends_download_complete_even_when_completion_hook_retries(tmp_path):
     sent: list[tuple[str, str]] = []
     events: list[dict] = []
@@ -488,6 +518,156 @@ def test_notifier_publishes_separate_progress_status_message(tmp_path):
     progress = watches[0]["progress_tracking"]
     assert progress["message_id"] == "progress-message-1"
     assert progress["last_message"].startswith("⬇️ Example.Movie")
+
+
+def test_notifier_retains_library_control_on_active_expired_and_completed_cards(tmp_path):
+    sent: list[tuple[str, str]] = []
+    status_updates: list[tuple[str, str | None, list[dict[str, str]] | None]] = []
+    store_path = tmp_path / "watches.json"
+    store = DownloadWatchStore(store_path)
+    client = FakeClient(
+        {
+            "abcdef": {
+                "name": "Example.Movie.2026.1080p.WEB-DL.H.264-GRP",
+                "state": "downloading",
+                "progress": 0.4,
+                "size": 2_000_000_000,
+                "hash": "abcdef",
+            }
+        }
+    )
+
+    async def fake_send(target, message):
+        sent.append((target, message))
+
+    async def fake_status_send(_target, _status_key, message, message_id=None, buttons=None):
+        status_updates.append((message, message_id, buttons))
+        return message_id or "progress-message-1"
+
+    notifier = DownloadCompletionNotifier(
+        store=store,
+        client=client,
+        send_message=fake_send,
+        send_status_message=fake_status_send,
+    )
+    store.upsert_watch(
+        info_hash="abcdef",
+        title="Example Movie",
+        notification_target="telegram:12345",
+        metadata={"library_controls": "enabled"},
+        requester_id="telegram:12345",
+        track_progress=True,
+    )
+
+    asyncio.run(notifier.poll_once())
+    payload = json.loads(store_path.read_text())
+    payload["watches"][0]["progress_tracking"]["expires_at"] = "2000-01-01T00:00:00+00:00"
+    store_path.write_text(json.dumps(payload))
+    asyncio.run(notifier.poll_once())
+    client.statuses["abcdef"] = {
+        "name": "Example.Movie.2026.1080p.WEB-DL.H.264-GRP",
+        "state": "uploading",
+        "progress": 1.0,
+        "size": 2_000_000_000,
+        "hash": "abcdef",
+    }
+    asyncio.run(notifier.poll_once())
+
+    library_button = {"text": "↪️ 📁", "callback_data": "dl:abcdef:library"}
+    assert len(status_updates) == 3
+    assert all(update[2] and update[2][-1] == library_button for update in status_updates)
+    assert status_updates[0][1] is None
+    assert status_updates[1][1] == "progress-message-1"
+    assert status_updates[2][1] == "progress-message-1"
+    assert sent == [("telegram:12345", "Download complete: Example Movie")]
+
+
+def test_notifier_creates_initial_completed_card_for_library_control_watch(tmp_path):
+    sent: list[tuple[str, str]] = []
+    status_updates: list[tuple[str, str | None, list[dict[str, str]] | None]] = []
+    store = DownloadWatchStore(tmp_path / "watches.json")
+    client = FakeClient(
+        {
+            "abcdef": {
+                "name": "Example.Movie.2026.1080p.WEB-DL.H.264-GRP",
+                "state": "uploading",
+                "progress": 1.0,
+                "hash": "abcdef",
+            }
+        }
+    )
+
+    async def fake_send(target, message):
+        sent.append((target, message))
+
+    async def fake_status_send(_target, _status_key, message, message_id=None, buttons=None):
+        status_updates.append((message, message_id, buttons))
+        return "progress-message-1"
+
+    notifier = DownloadCompletionNotifier(
+        store=store,
+        client=client,
+        send_message=fake_send,
+        send_status_message=fake_status_send,
+    )
+    store.upsert_watch(
+        info_hash="abcdef",
+        title="Example Movie",
+        notification_target="telegram:12345",
+        metadata={"library_controls": "enabled"},
+        requester_id="telegram:12345",
+        track_progress=True,
+    )
+
+    asyncio.run(notifier.poll_once())
+
+    assert len(status_updates) == 1
+    assert status_updates[0][1] is None
+    assert status_updates[0][2] == [{"text": "↪️ 📁", "callback_data": "dl:abcdef:library"}]
+    assert sent == [("telegram:12345", "Download complete: Example Movie")]
+
+
+def test_notifier_does_not_add_library_control_for_unmarked_or_invalid_hash_watch(tmp_path):
+    status_updates: list[list[dict[str, str]] | None] = []
+    store = DownloadWatchStore(tmp_path / "watches.json")
+    client = FakeClient(
+        {
+            "abcdef": {"name": "Unmarked", "state": "downloading", "progress": 0.4, "hash": "abcdef"},
+            "not-hex": {"name": "Invalid", "state": "downloading", "progress": 0.4, "hash": "not-hex"},
+        }
+    )
+
+    async def fake_send(_target, _message):
+        raise AssertionError("completion messages should not be sent")
+
+    async def fake_status_send(_target, _status_key, _message, _message_id=None, buttons=None):
+        status_updates.append(buttons)
+        return "progress-message"
+
+    notifier = DownloadCompletionNotifier(
+        store=store,
+        client=client,
+        send_message=fake_send,
+        send_status_message=fake_status_send,
+    )
+    store.upsert_watch(
+        info_hash="abcdef",
+        title="Unmarked",
+        notification_target="telegram:12345",
+        track_progress=True,
+    )
+    store.upsert_watch(
+        info_hash="not-hex",
+        title="Invalid",
+        notification_target="telegram:12345",
+        metadata={"library_controls": "enabled"},
+        track_progress=True,
+    )
+
+    asyncio.run(notifier.poll_once())
+
+    assert len(status_updates) == 2
+    assert all(buttons and all(button["text"] != "↪️ 📁" for button in buttons) for buttons in status_updates)
 
 
 def test_notifier_keeps_watch_when_progress_status_send_fails(tmp_path):
@@ -756,6 +936,7 @@ def test_mcp_wrapper_registers_completion_followup_message():
             notification_target="telegram:12345",
             requester_id="user-a",
             completion_followup_message="下载完成，准备开始处理字幕。",
+            notification_language="zh-CN",
         )
     )
 
@@ -763,7 +944,56 @@ def test_mcp_wrapper_registers_completion_followup_message():
         "imdb_id": "tt1234567",
         "media_type": "movie",
         "completion_followup_message": "下载完成，准备开始处理字幕。",
+        "notification_language": "zh-CN",
     }
+
+
+def test_mcp_wrapper_persists_library_control_capability_from_trusted_payload():
+    notifier = FakeNotifier()
+    payload = {
+        "title": "Example Movie",
+        "download_status": {"hash": "ABCDEF1234567890"},
+        "library_route": {"can_change": True},
+    }
+
+    asyncio.run(
+        _maybe_register_completion_watch(
+            notifier,
+            payload=payload,
+            notification_target="telegram:12345",
+            requester_id="user-a",
+        )
+    )
+
+    assert notifier.watches[0]["metadata"] == {"library_controls": "enabled"}
+
+
+@pytest.mark.parametrize(
+    ("library_route", "info_hash"),
+    [
+        ({"can_change": False}, "abcdef"),
+        ({"can_change": True}, "not-hex"),
+        ({"can_change": True}, "a" * 41),
+    ],
+)
+def test_mcp_wrapper_does_not_persist_untrusted_library_control_capability(library_route, info_hash):
+    notifier = FakeNotifier()
+    payload = {
+        "title": "Example Movie",
+        "download_status": {"hash": info_hash},
+        "library_route": library_route,
+    }
+
+    asyncio.run(
+        _maybe_register_completion_watch(
+            notifier,
+            payload=payload,
+            notification_target="telegram:12345",
+            requester_id="user-a",
+        )
+    )
+
+    assert notifier.watches[0]["metadata"] == {}
 
 
 def test_mcp_wrapper_does_not_store_incomplete_future_content_path():

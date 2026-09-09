@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from mpilot.mcp.acquisition_notifications import DownloadCompletionNotifier
+from mpilot.mcp.resource_monitor import ResourceAvailabilityNotifier
 from mpilot.runtime import MediaWorkflowRuntime
 from mpilot.runtime.cli import default_runtime_store_dir
 from mpilot.runtime.dispatcher import dispatch_ready_babelarr_actions
@@ -59,6 +60,7 @@ def release_daemon_lock(handle: Any) -> None:
 async def run_daemon_once(
     *,
     acquisition_notifier: DownloadCompletionNotifier | None = None,
+    resource_notifier: ResourceAvailabilityNotifier | None = None,
     run_acquisition: bool = True,
     run_subtitle_notifications_step: bool = True,
     run_runtime_dispatch: bool = True,
@@ -73,6 +75,8 @@ async def run_daemon_once(
     if run_acquisition:
         notifier = acquisition_notifier or DownloadCompletionNotifier.from_env()
         steps.append(await _run_async_step("acquisition_downloads", notifier.poll_once))
+        resources = resource_notifier or ResourceAvailabilityNotifier.from_env()
+        steps.append(await _run_async_step("acquisition_resources", resources.poll_once))
 
     if run_subtitle_notifications_step:
         step = subtitle_notification_step or _default_subtitle_notification_step

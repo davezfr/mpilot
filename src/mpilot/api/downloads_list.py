@@ -78,6 +78,7 @@ async def render_downloads_status_message(
         downloads = await list_downloads_from_qbittorrent(settings, requester_id=requester_id)
         return RenderedDownloadsStatusResponse(
             message=render_downloads_status(downloads),
+            message_key="download_status_list" if downloads else "no_active_downloads",
             watch_policy=_watch_policy(),
             downloads=downloads,
         )
@@ -110,8 +111,13 @@ async def render_download_status_message(
         if status is None:
             raise HTTPException(status_code=404, detail="Download not found")
         rendered = render_download_status_payload(status)
+        from mpilot.acquisition.services.movie_library_controls import has_registered_download
+
+        if has_registered_download(settings, info_hash=info_hash, requester_id=requester_id):
+            rendered["buttons"].append({"text": "↪️ 📁", "callback_data": f"dl:{info_hash}:library"})
         return RenderedDownloadStatusResponse(
             message=rendered["message"],
+            message_key="download_status",
             watch_policy=_watch_policy(),
             download=status,
             buttons=rendered["buttons"],

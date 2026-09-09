@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Awaitable
 
 import httpx
 
@@ -10,7 +11,9 @@ from mpilot.acquisition.config import Settings
 from mpilot.acquisition.domain.quality import extract_imdb_id, normalize_user_message, parse_quality
 from mpilot.acquisition.domain.search_results import build_prowlarr_search_params, normalize_search_results
 from mpilot.acquisition.exceptions import UpstreamServiceError
+from mpilot.acquisition.http import http_client
 from mpilot.acquisition.models import IndexerImdbSearchMode, ProwlarrIndexer, SearchRequest, SearchResult
+from mpilot.acquisition.services.telemetry import upstream_call
 
 
 logger = logging.getLogger("qbitlarr-api.prowlarr")
@@ -87,10 +90,13 @@ async def _search_imdb_by_indexer_mode(
         logger.info("No configured IMDb-capable indexers are in scope for imdb_id=%s", imdb_id)
         return []
 
-    groups = await asyncio.gather(*(search for _mode, search in searches))
+    groups = await _gather_partial_searches(
+        searches,
+        scope=f"IMDb routing for {imdb_id}",
+    )
     tagged_groups = [
         [result.model_copy(update={"source_search_mode": mode}) for result in group]
-        for (mode, _search), group in zip(searches, groups)
+        for mode, group in groups
     ]
     merged = _merge_search_results(tagged_groups)
     logger.info(
@@ -111,13 +117,16 @@ async def _search_prowlarr_once(
     compatibility_groups = await _hd_category_compatibility_groups(request, settings)
     if compatibility_groups is not None:
         hd_ids, parent_ids = compatibility_groups
-        searches = []
+        searches: list[tuple[str, Awaitable[list[SearchResult]]]] = []
         if hd_ids:
             searches.append(
-                _search_resolution_filtered_results(
-                    request.model_copy(update={"indexer_ids": hd_ids}),
-                    settings,
-                    search_type=search_type,
+                (
+                    f"native HD categories indexers={hd_ids}",
+                    _search_resolution_filtered_results(
+                        request.model_copy(update={"indexer_ids": hd_ids}),
+                        settings,
+                        search_type=search_type,
+                    ),
                 )
             )
         if parent_ids:
@@ -129,19 +138,70 @@ async def _search_prowlarr_once(
                 )
             )
             searches.append(
-                _search_resolution_filtered_results(
-                    request.model_copy(
-                        update={"categories": parent_categories, "indexer_ids": parent_ids}
+                (
+                    f"parent categories indexers={parent_ids}",
+                    _search_resolution_filtered_results(
+                        request.model_copy(
+                            update={"categories": parent_categories, "indexer_ids": parent_ids}
+                        ),
+                        settings,
+                        search_type=search_type,
                     ),
-                    settings,
-                    search_type=search_type,
                 )
             )
         if searches:
-            return _merge_search_results(await asyncio.gather(*searches))
+            successful = await _gather_partial_searches(
+                searches,
+                scope="HD category compatibility routing",
+            )
+            return _merge_search_results([group for _label, group in successful])
         return []
 
     return await _search_prowlarr_request(request, settings, search_type=search_type)
+
+
+async def _gather_partial_searches(
+    searches: list[tuple[str, Awaitable[list[SearchResult]]]],
+    *,
+    scope: str,
+) -> list[tuple[str, list[SearchResult]]]:
+    """Keep successful independent Prowlarr branches when peers fail.
+
+    Search routing deliberately fans out across indexer groups. One unavailable
+    indexer must not discard results already returned by another group. If no
+    branch completes successfully, preserve the existing upstream-error
+    contract by raising the first failure.
+    """
+
+    outcomes = await asyncio.gather(
+        *(search for _label, search in searches),
+        return_exceptions=True,
+    )
+    successful: list[tuple[str, list[SearchResult]]] = []
+    failures: list[UpstreamServiceError] = []
+    for (label, _search), outcome in zip(searches, outcomes):
+        if isinstance(outcome, asyncio.CancelledError):
+            raise outcome
+        if isinstance(outcome, BaseException):
+            if not isinstance(outcome, UpstreamServiceError):
+                raise outcome
+            failures.append(outcome)
+            logger.warning("%s branch %s failed: %s", scope, label, outcome)
+            continue
+        successful.append((label, outcome))
+
+    if successful:
+        if failures:
+            logger.warning(
+                "%s completed with %s successful branch(es) and %s failed branch(es)",
+                scope,
+                len(successful),
+                len(failures),
+            )
+        return successful
+    if failures:
+        raise failures[0]
+    return []
 
 
 async def _search_prowlarr_request(
@@ -156,10 +216,11 @@ async def _search_prowlarr_request(
 
     for attempt in range(1, PROWLARR_SEARCH_MAX_ATTEMPTS + 1):
         try:
-            async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
-                response = await client.get(url, params=params, headers=headers)
-                response.raise_for_status()
-                payload = response.json()
+            async with http_client(timeout=settings.request_timeout_seconds) as client:
+                with upstream_call("indexer", "prowlarr", "search"):
+                    response = await client.get(url, params=params, headers=headers)
+                    response.raise_for_status()
+                    payload = response.json()
                 break
         except httpx.HTTPStatusError as exc:
             status_code = exc.response.status_code
@@ -375,10 +436,11 @@ async def check_prowlarr_health(settings: Settings) -> dict[str, str]:
 async def _get_prowlarr_json(url: str, settings: Settings):
     headers = {"X-Api-Key": settings.prowlarr_api_key}
     try:
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
-            response = await client.get(url, headers=headers)
-            response.raise_for_status()
-            return response.json()
+        async with http_client(timeout=settings.request_timeout_seconds) as client:
+            with upstream_call("indexer", "prowlarr", "metadata"):
+                response = await client.get(url, headers=headers)
+                response.raise_for_status()
+                return response.json()
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code
         logger.warning("Prowlarr request failed with HTTP %s", status_code)

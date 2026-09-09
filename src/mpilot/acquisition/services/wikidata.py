@@ -3,19 +3,23 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import httpx
 
 from mpilot.acquisition.config import Settings
 from mpilot.acquisition.domain.quality import extract_external_movie_id, normalize_user_message
 from mpilot.acquisition.exceptions import UpstreamServiceError
+from mpilot.acquisition.http import http_client
+from mpilot.acquisition.services.metadata_cache import METADATA_CACHE_KIND, get_metadata_cache
+from mpilot.acquisition.services.telemetry import upstream_call
 
 
 logger = logging.getLogger("qbitlarr-api.wikidata")
 
 WIKIDATA_SPARQL_URL = "https://query.wikidata.org/sparql"
 WIKIDATA_MWAPI_ENDPOINT = "www.wikidata.org"
+IMDB_SUGGESTION_URL = "https://v2.sg.media-imdb.com/suggestion/x/{query}.json"
 SOURCE_PROPERTY_IDS = {
     "douban": "P4529",
     "allocine": "P1265",
@@ -106,10 +110,25 @@ async def search_movie_candidates(
 
 
 async def resolve_imdb_metadata(imdb_id: str, settings: Settings) -> dict[str, Any] | None:
-    """Resolve canonical English title, year, and media type for an IMDb title ID."""
+    """Resolve canonical IMDb metadata with bounded short-term caching."""
     normalized = imdb_id.strip().lower()
     if not re.fullmatch(r"tt\d{6,12}", normalized):
         return None
+
+    ttl_seconds, capacity = _metadata_cache_options(settings)
+    cache_key = f"{type(settings).__name__}:{normalized}"
+    return await get_metadata_cache().get_or_load(
+        METADATA_CACHE_KIND,
+        cache_key,
+        lambda: _resolve_imdb_metadata_uncached(normalized, settings),
+        ttl_seconds=ttl_seconds,
+        capacity=capacity,
+    )
+
+
+async def _resolve_imdb_metadata_uncached(imdb_id: str, settings: Settings) -> dict[str, Any] | None:
+    """Resolve canonical English title, year, and media type for an IMDb title ID."""
+    normalized = imdb_id
 
     type_values = " ".join(f"wd:{qid}" for qid in MOVIE_CANDIDATE_TYPE_QIDS)
     query = (
@@ -123,7 +142,94 @@ async def resolve_imdb_metadata(imdb_id: str, settings: Settings) -> dict[str, A
         'SERVICE wikibase:label { bd:serviceParam wikibase:language "en" . } '
         "} ORDER BY ?year LIMIT 20"
     )
-    return _parse_imdb_metadata(await _run_sparql(query, settings, raise_on_error=True), imdb_id=normalized)
+    try:
+        metadata = _parse_imdb_metadata(
+            await _run_sparql(query, settings, raise_on_error=True),
+            imdb_id=normalized,
+        )
+    except UpstreamServiceError as exc:
+        logger.warning(
+            "Wikidata IMDb metadata lookup failed for %s; trying IMDb suggestions: %s",
+            normalized,
+            exc,
+        )
+        return await _resolve_imdb_suggestion_metadata(normalized, settings)
+
+    if metadata is not None:
+        return metadata
+
+    logger.info(
+        "Wikidata returned no complete IMDb metadata for %s; trying IMDb suggestions",
+        normalized,
+    )
+    return await _resolve_imdb_suggestion_metadata(normalized, settings)
+
+
+async def _resolve_imdb_suggestion_metadata(
+    imdb_id: str,
+    settings: Settings,
+) -> dict[str, Any] | None:
+    """Resolve one exact title ID through IMDb's public suggestion feed."""
+    url = IMDB_SUGGESTION_URL.format(query=quote(imdb_id, safe=""))
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "MPilot/0.1 (IMDb identity metadata fallback)",
+    }
+    try:
+        async with http_client(timeout=settings.request_timeout_seconds, headers=headers) as client:
+            with upstream_call("metadata", "imdb", "metadata_suggestion"):
+                response = await client.get(url)
+                response.raise_for_status()
+                payload = response.json()
+    except httpx.HTTPStatusError as exc:
+        logger.warning("IMDb metadata fallback failed with HTTP %s", exc.response.status_code)
+        raise UpstreamServiceError(
+            f"IMDb metadata fallback failed with HTTP {exc.response.status_code}"
+        ) from exc
+    except httpx.RequestError as exc:
+        logger.warning("IMDb metadata fallback failed: %s", exc.__class__.__name__)
+        raise UpstreamServiceError("IMDb metadata fallback is unreachable") from exc
+    except ValueError as exc:
+        raise UpstreamServiceError("IMDb metadata fallback returned invalid JSON") from exc
+
+    rows = payload.get("d") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return None
+
+    for row in rows:
+        if not isinstance(row, dict) or row.get("id") != imdb_id:
+            continue
+        title = row.get("l")
+        media_type = _imdb_suggestion_media_type(row.get("qid"))
+        year = _parse_year(row.get("y"))
+        if (
+            not isinstance(title, str)
+            or not title.strip()
+            or media_type is None
+            or (media_type == "movie" and year is None)
+        ):
+            continue
+        return {
+            "imdb_id": imdb_id,
+            "canonical_title": " ".join(title.split()),
+            "title_aliases": [],
+            "year": year,
+            "media_type": media_type,
+            "metadata_source": "imdb_suggestion",
+            "wikidata_qid": None,
+        }
+    return None
+
+
+def _imdb_suggestion_media_type(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    normalized = value.casefold()
+    if normalized in {"movie", "tvmovie", "video"}:
+        return "movie"
+    if normalized in {"tvseries", "tvminiseries"}:
+        return "tv"
+    return None
 
 
 def _parse_imdb_metadata(payload: dict[str, Any] | None, *, imdb_id: str) -> dict[str, Any] | None:
@@ -203,10 +309,11 @@ async def _run_sparql(
     params = {"query": query, "format": "json"}
 
     try:
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds) as client:
-            response = await client.get(WIKIDATA_SPARQL_URL, params=params, headers=headers)
-            response.raise_for_status()
-            payload = response.json()
+        async with http_client(timeout=settings.request_timeout_seconds) as client:
+            with upstream_call("metadata", "wikidata", "sparql"):
+                response = await client.get(WIKIDATA_SPARQL_URL, params=params, headers=headers)
+                response.raise_for_status()
+                payload = response.json()
     except httpx.HTTPStatusError as exc:
         logger.warning("Wikidata query failed with HTTP %s", exc.response.status_code)
         if raise_on_error:
@@ -228,6 +335,18 @@ async def _run_sparql(
             raise UpstreamServiceError("Wikidata returned an unexpected response shape")
         return None
     return payload
+
+
+def _metadata_cache_options(settings: Settings) -> tuple[float, int]:
+    """Read cache options while keeping minimal test/dry-run settings compatible."""
+    try:
+        ttl_seconds = float(getattr(settings, "metadata_cache_ttl_seconds", 0.0))
+        capacity = int(getattr(settings, "metadata_cache_capacity", 0))
+    except (TypeError, ValueError):
+        return 0.0, 0
+    if ttl_seconds < 0 or capacity < 0:
+        return 0.0, 0
+    return ttl_seconds, capacity
 
 
 def _build_movie_candidate_query(search_text: str) -> str:

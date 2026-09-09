@@ -249,6 +249,34 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(payload["error"]["type"], "PlexConfigurationError")
         self.assertIn("PLEX_BASE_URL is required", payload["error"]["message"])
 
+    def test_run_cli_summary_removes_fixed_language_proposal_fallback(self):
+        proposal = {
+            "action": "confirm_low_confidence_subtitle",
+            "message_key": "low_confidence_subtitle_confirmation",
+            "message": "Continue anyway?",
+        }
+        with patch.object(mcp_server.cli_module, "summary_from_args", return_value={"proposal": proposal}):
+            with patch.object(mcp_server.cli_module, "build_parser") as parser:
+                parser.return_value.parse_args.return_value = object()
+                payload = mcp_server.run_cli_summary(["job-show", "job_123"])
+
+        self.assertNotIn("message", payload["proposal"])
+        self.assertEqual(payload["proposal"]["message_key"], "low_confidence_subtitle_confirmation")
+
+    def test_run_cli_summary_removes_fixed_language_stage_fallback(self):
+        summary = {
+            "status": "running",
+            "progress": {"stage": "translating", "message": "Translating subtitles.", "details": {"chunk": 2}},
+        }
+        with patch.object(mcp_server.cli_module, "summary_from_args", return_value=summary):
+            with patch.object(mcp_server.cli_module, "build_parser") as parser:
+                parser.return_value.parse_args.return_value = object()
+                payload = mcp_server.run_cli_summary(["job-show", "job_123"])
+
+        self.assertEqual(payload["progress"]["stage"], "translating")
+        self.assertNotIn("message", payload["progress"])
+        self.assertEqual(payload["progress"]["details"], {"chunk": 2})
+
     def test_create_mcp_server_registers_expected_tools(self):
         fake_fastmcp_module = types.ModuleType("mcp.server.fastmcp")
         fake_fastmcp_module.FastMCP = FakeFastMCP

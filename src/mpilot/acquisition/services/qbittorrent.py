@@ -18,7 +18,9 @@ import qbittorrentapi
 from mpilot.acquisition.config import Settings
 from mpilot.acquisition.domain.torrent_metadata import parse_torrent_info_hash
 from mpilot.acquisition.exceptions import SharedDownloadControlError, UpstreamServiceError
+from mpilot.acquisition.http import http_client
 from mpilot.acquisition.models import TorrentStatus
+from mpilot.acquisition.services.telemetry import upstream_call
 
 
 logger = logging.getLogger("qbitlarr-api.qbittorrent")
@@ -140,7 +142,7 @@ async def _download_torrent_file(download_link: str, settings: Settings) -> byte
         return _TORRENT_FILE_CACHE[fetch_url]
 
     try:
-        async with httpx.AsyncClient(timeout=settings.request_timeout_seconds, follow_redirects=False) as client:
+        async with http_client(timeout=settings.request_timeout_seconds, follow_redirects=False) as client:
             content = await _fetch_torrent_file(client, fetch_url, settings)
     except httpx.HTTPError as exc:
         logger.warning("Torrent file fetch failed: %s", exc.__class__.__name__)
@@ -154,44 +156,50 @@ async def _fetch_torrent_file(client, fetch_url: str, settings: Settings) -> byt
     current_url = fetch_url
     for redirect_count in range(_TORRENT_FILE_MAX_REDIRECTS + 1):
         _validate_torrent_fetch_url(current_url, settings)
-        async with client.stream("GET", current_url) as response:
-            response_url = getattr(response, "url", None)
-            if response_url is not None:
-                _validate_torrent_fetch_url(str(response_url), settings)
+        with upstream_call(
+            "validation",
+            "prowlarr",
+            "torrent_file",
+            ignore_exceptions=(_TorrentPeerLinkRedirect,),
+        ):
+            async with client.stream("GET", current_url) as response:
+                response_url = getattr(response, "url", None)
+                if response_url is not None:
+                    _validate_torrent_fetch_url(str(response_url), settings)
 
-            if response.status_code in {301, 302, 303, 307, 308}:
-                location = response.headers.get("location")
-                if not location or redirect_count >= _TORRENT_FILE_MAX_REDIRECTS:
-                    raise UpstreamServiceError("Torrent URL returned an invalid redirect")
-                next_url = urljoin(current_url, location)
-                if urlparse(next_url).scheme.lower() in {"magnet", "bc"}:
-                    raise _TorrentPeerLinkRedirect(next_url)
-                _validate_torrent_fetch_url(next_url, settings)
-                current_url = next_url
-                continue
-
-            response.raise_for_status()
-            content_type = response.headers.get("content-type", "").casefold()
-            if "html" in content_type:
-                logger.warning("Torrent file URL returned HTML content")
-                raise UpstreamServiceError("Torrent URL returned HTML instead of torrent data")
-
-            chunks = []
-            total_bytes = 0
-            async for chunk in response.aiter_bytes():
-                if not chunk:
+                if response.status_code in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("location")
+                    if not location or redirect_count >= _TORRENT_FILE_MAX_REDIRECTS:
+                        raise UpstreamServiceError("Torrent URL returned an invalid redirect")
+                    next_url = urljoin(current_url, location)
+                    if urlparse(next_url).scheme.lower() in {"magnet", "bc"}:
+                        raise _TorrentPeerLinkRedirect(next_url)
+                    _validate_torrent_fetch_url(next_url, settings)
+                    current_url = next_url
                     continue
-                total_bytes += len(chunk)
-                if total_bytes > _TORRENT_FILE_MAX_BYTES:
-                    logger.warning("Torrent file response exceeded size limit")
-                    raise UpstreamServiceError("Torrent file response is too large")
-                chunks.append(chunk)
 
-            content = b"".join(chunks)
-            if not content:
-                logger.warning("Torrent file URL returned an empty response")
-                raise UpstreamServiceError("Torrent file response was empty")
-            return content
+                response.raise_for_status()
+                content_type = response.headers.get("content-type", "").casefold()
+                if "html" in content_type:
+                    logger.warning("Torrent file URL returned HTML content")
+                    raise UpstreamServiceError("Torrent URL returned HTML instead of torrent data")
+
+                chunks = []
+                total_bytes = 0
+                async for chunk in response.aiter_bytes():
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > _TORRENT_FILE_MAX_BYTES:
+                        logger.warning("Torrent file response exceeded size limit")
+                        raise UpstreamServiceError("Torrent file response is too large")
+                    chunks.append(chunk)
+
+                content = b"".join(chunks)
+                if not content:
+                    logger.warning("Torrent file URL returned an empty response")
+                    raise UpstreamServiceError("Torrent file response was empty")
+                return content
 
     raise UpstreamServiceError("Torrent URL returned too many redirects")
 
@@ -324,6 +332,7 @@ def _torrent_status_from_client_torrent(torrent) -> TorrentStatus:
         hash=torrent.hash,
         download_speed=_optional_int(getattr(torrent, "dlspeed", None)),
         eta=_optional_int(getattr(torrent, "eta", None)),
+        save_path=(getattr(torrent, "save_path", None) if isinstance(getattr(torrent, "save_path", None), str) else None),
         content_path=_torrent_content_path(torrent) if _torrent_is_complete(torrent) else None,
     )
 

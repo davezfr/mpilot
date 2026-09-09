@@ -5,13 +5,14 @@ import logging
 from fastapi import APIRouter, HTTPException, Request
 
 from mpilot.api.auth import require_snapshot_owner
-from mpilot.api.handle import (
+from mpilot.api.response_helpers import (
     DEFAULT_SEARCH_CATEGORIES,
-    _choice_style,
-    _manual_result_limit,
-    _manual_results_response,
-    _preferences,
+    choice_style,
+    manual_result_limit,
+    manual_results_response,
+    preferences,
 )
+from mpilot.api.result_selection import rank_results
 from mpilot.acquisition.config import get_settings
 from mpilot.acquisition.domain.complementary_search import validate_complementary_results
 from mpilot.acquisition.domain.quality import contains_premium_quality_request, extract_requested_resolution
@@ -19,6 +20,7 @@ from mpilot.acquisition.exceptions import ConfigurationError, UpstreamServiceErr
 from mpilot.acquisition.models import HandleResponse, SearchRequest
 from mpilot.acquisition.services.prowlarr import search_prowlarr
 from mpilot.acquisition.services.query_snapshots import QuerySnapshotStore
+from mpilot.acquisition.services.telemetry import search_phase, track_search_request
 from mpilot.acquisition.services.wikidata import resolve_imdb_metadata
 
 
@@ -42,6 +44,7 @@ METADATA_UNAVAILABLE_MESSAGE = (
     ),
     tags=["acquisition"],
 )
+@track_search_request("complementary_search")
 async def complementary_search(query_id: str, request: Request) -> HandleResponse:
     try:
         settings = get_settings()
@@ -63,17 +66,24 @@ async def complementary_search(query_id: str, request: Request) -> HandleRespons
         categories = list(DEFAULT_SEARCH_CATEGORIES)
     trigger = "automatic_empty" if snapshot.status == "imdb_empty" else "user_requested"
 
-    try:
-        metadata = await resolve_imdb_metadata(imdb_id or "", settings)
-    except UpstreamServiceError as exc:
-        store.append(
-            query_id=query_id,
-            status="complementary_error",
-            reason="complementary_metadata_error",
-            results=[],
-            metadata={"trigger": trigger, "metadata_source": "wikidata"},
-        )
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    metadata = _saved_canonical_metadata(
+        request_context,
+        imdb_id=imdb_id,
+        media_type=media_type,
+    )
+    if metadata is None:
+        try:
+            with search_phase("metadata"):
+                metadata = await resolve_imdb_metadata(imdb_id or "", settings)
+        except UpstreamServiceError as exc:
+            store.append(
+                query_id=query_id,
+                status="complementary_error",
+                reason="complementary_metadata_error",
+                results=[],
+                metadata={"trigger": trigger, "metadata_source": "wikidata"},
+            )
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
     if not metadata:
         store.append(
             query_id=query_id,
@@ -129,15 +139,16 @@ async def complementary_search(query_id: str, request: Request) -> HandleRespons
         )
 
     try:
-        raw_results = await search_prowlarr(
-            SearchRequest(
-                query=query_used,
-                categories=categories,
-                indexer_ids=indexer_ids,
-                result_resolution=requested_resolution or _preferences(settings).resolution,
-            ),
-            settings,
-        )
+        with search_phase("indexer"):
+            raw_results = await search_prowlarr(
+                SearchRequest(
+                    query=query_used,
+                    categories=categories,
+                    indexer_ids=indexer_ids,
+                    result_resolution=requested_resolution or preferences(settings).resolution,
+                ),
+                settings,
+            )
     except UpstreamServiceError as exc:
         store.append(
             query_id=query_id,
@@ -149,14 +160,21 @@ async def complementary_search(query_id: str, request: Request) -> HandleRespons
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     title_aliases = metadata.get("title_aliases") if isinstance(metadata.get("title_aliases"), list) else []
-    validated = validate_complementary_results(
-        raw_results,
-        canonical_title=canonical_title,
-        title_aliases=title_aliases,
-        year=year,
-    )
+    with search_phase("validation"):
+        validated = validate_complementary_results(
+            raw_results,
+            canonical_title=canonical_title,
+            title_aliases=title_aliases,
+            year=year,
+        )
+        validated = rank_results(
+            validated, media_type=media_type or "movie",
+            prefer_premium=contains_premium_quality_request(original_input),
+            requested_resolution=requested_resolution, require_min_seeders=False,
+            preferences=preferences(settings),
+        )
     snapshot_status = "complementary_ready" if validated else "complementary_empty"
-    store.append(
+    saved_snapshot = store.append(
         query_id=query_id,
         status=snapshot_status,
         reason="complementary_results_ready" if validated else "complementary_no_valid_results",
@@ -172,8 +190,10 @@ async def complementary_search(query_id: str, request: Request) -> HandleRespons
             snapshot_status=snapshot_status,
         )
 
-    return _manual_results_response(
-        sorted(validated, key=lambda result: (result.seeders or 0, result.size or 0), reverse=True),
+    return manual_results_response(
+        validated,
+        preserve_order=True,
+        snapshot_version=saved_snapshot.snapshots[-1].version,
         status="success",
         message=_results_message(trigger=trigger, query_used=query_used),
         message_key=(
@@ -187,14 +207,16 @@ async def complementary_search(query_id: str, request: Request) -> HandleRespons
         requested_resolution=requested_resolution,
         query_id=query_id,
         snapshot_status=snapshot_status,
-        preferences=_preferences(settings),
+        preferences=preferences(settings),
         compact_labels=False,
-        manual_result_limit=_manual_result_limit(settings),
-        choice_style=_choice_style(settings),
+        manual_result_limit=manual_result_limit(settings),
+        choice_style=choice_style(settings),
         imdb_id=imdb_id,
         search_strategy="complementary",
         query_used=query_used,
         results_verified_by_imdb_id=False,
+        media_title=canonical_title,
+        media_year=year,
     )
 
 
@@ -238,6 +260,45 @@ def _empty_response(
 
 def _optional_string(value: object) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _saved_canonical_metadata(
+    request_context: dict,
+    *,
+    imdb_id: str | None,
+    media_type: str | None,
+) -> dict | None:
+    """Reuse the canonical movie identity saved by current IMDb workflows."""
+    canonical_title = _optional_string(request_context.get("canonical_title"))
+    canonical_year = _optional_year(request_context.get("canonical_year"))
+    raw_title_aliases = request_context.get("title_aliases")
+    if (
+        not imdb_id
+        or media_type != "movie"
+        or canonical_title is None
+        or canonical_year is None
+        or not isinstance(raw_title_aliases, list)
+        or not all(isinstance(value, str) for value in raw_title_aliases)
+    ):
+        return None
+    return {
+        "imdb_id": imdb_id,
+        "canonical_title": canonical_title,
+        "title_aliases": list(dict.fromkeys(value.strip() for value in raw_title_aliases if value.strip())),
+        "year": canonical_year,
+        "media_type": media_type,
+        "metadata_source": "snapshot",
+    }
+
+
+def _optional_year(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        year = int(value)
+    except (TypeError, ValueError):
+        return None
+    return year if 1800 <= year <= 2200 else None
 
 
 def _media_type(value: object) -> str | None:

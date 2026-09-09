@@ -53,6 +53,13 @@ def build_prowlarr_search_params(
     if not query_parts:
         raise ValueError("Either identifier or query is required")
 
+    # /api/v1/search binds scope through NewznabRequest.QueryToParams.
+    if search_type == "tvsearch":
+        if request.season is not None:
+            query_parts.append(f"{{Season:{request.season}}}")
+        if request.episode is not None:
+            query_parts.append(f"{{Episode:{request.episode}}}")
+
     params: dict[str, Any] = {
         "query": " ".join(query_parts),
         "type": search_type,

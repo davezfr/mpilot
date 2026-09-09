@@ -21,7 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--interval-seconds", type=float, default=5.0, help="Loop sleep interval outside --once.")
     parser.add_argument("--runtime-store-dir", type=Path, help="Runtime workflow store directory.")
     parser.add_argument("--job-store-dir", type=Path, help="MPilot subtitle job store directory.")
-    parser.add_argument("--no-acquisition", action="store_true", help="Disable acquisition download notification polling.")
+    parser.add_argument("--no-acquisition", action="store_true", help="Disable acquisition download and resource notification polling.")
     parser.add_argument(
         "--no-subtitle-notifications",
         action="store_true",
