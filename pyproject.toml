@@ -36,7 +36,7 @@ download = [
 ]
 subtitles = []
 mcp = [
-  "mcp==1.28.1",
+  "mcp==1.30.0",
 ]
 all = [
   "fastapi==0.139.0",
@@ -45,7 +45,7 @@ all = [
   "httpx==0.28.1",
   "qbittorrent-api==2026.7.0",
   "fastapi-mcp==0.4.0",
-  "mcp==1.28.1",
+  "mcp==1.30.0",
 ]
 dev = [
   "httpx2==2.5.0",
