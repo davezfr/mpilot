@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from concurrent.futures import Future
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -32,6 +34,7 @@ def load_plugin(profile_home: Path, name: str):
     require(spec is not None and spec.loader is not None, f"cannot load plugin: {name}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
+    sys.modules["hermes_plugins." + name.replace("-", "_")] = module
     spec.loader.exec_module(module)
     return module
 
@@ -174,6 +177,165 @@ def check_contracts(profile_home: Path):
         modern_args, {"choices": ["1", "2"], "display_table": modern_table}),
         "guard rejects numeric release choices")
     check_dispatch(clarify_tool, modern_args, adapter)
+    check_complete_choices(controls, guard, adapter, clarify_tool, CLARIFY_SCHEMA)
+
+
+def check_complete_choices(controls, guard, adapter, clarify_tool, schema):
+    """Exercise the real host normalizer between freshness validation and rendering."""
+    from tools import clarify_gateway
+    from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS, InlineToolContext
+    from gateway.run_turn_runner_clarify_delivery import _clarify_send_then_wait
+    choices = ["1", "2", "3", "4", "5", "🔎"]
+    table = "\n".join(f"{i}. Example {i} · 🧲 {i} · 💾 1GB" for i in range(1, 6))
+    question = f"Choose a release\n```text\n{table}\n```"
+    env = {"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_USER_ID": "1",
+           "HERMES_SESSION_ID": "full-probe", "HERMES_SESSION_KEY": "probe-session"}
+
+    async def render_and_select(text, offered, selected):
+        require(not offered, "host bridge was not normalized as open-ended")
+        entry = clarify_gateway.register("full-probe", "probe-session", text, offered)
+        try:
+            adapter._send_message_with_thread_fallback.reset_mock()
+            result = await adapter.send_clarify("1", text, offered, "full-probe", "probe-session")
+            require(result.success, "complete choice rendering failed")
+            sent = adapter._send_message_with_thread_fallback.call_args
+            require(sent is not None, "complete choice renderer was bypassed")
+            rows = sent.kwargs["reply_markup"].inline_keyboard
+            require(len(rows) == 1 and [b.text for b in rows[0]] == choices,
+                    "complete choices were truncated or labels changed")
+            require([b.callback_data for b in rows[0]] == [f"cl:full-probe:{i}" for i in range(6)],
+                    "complete choice callback indices changed")
+            require("<pre>" in sent.kwargs["text"] and "```" not in sent.kwargs["text"],
+                    "complete choice table is not HTML preformatted")
+            require(entry.choices == choices and not entry.awaiting_text,
+                    "pending entry lost complete choice/text-response semantics")
+            require(clarify_gateway._coerce_text_response(entry, "5") == "5"
+                    and clarify_gateway._coerce_text_response(entry, "🔎") == "🔎",
+                    "complete choice text selection changed")
+            query = SimpleNamespace(data="", message=None,
+                                    from_user=SimpleNamespace(id=2, first_name="Probe"),
+                                    answer=AsyncMock(), edit_message_text=AsyncMock())
+            with patch.object(adapter, "_is_callback_user_authorized", return_value=True), \
+                 patch.object(adapter, "_qbot_language_for_query", return_value="en"):
+                await adapter._handle_qbitlarr_choice_callback(query, "cl:full-probe:4")
+                require(not entry.event.is_set(), "another requester resolved complete choices")
+                query.from_user.id = 1
+                await adapter._handle_qbitlarr_choice_callback(query, "cl:full-probe:6")
+                require(not entry.event.is_set(), "out-of-range choice resolved")
+                await adapter._handle_qbitlarr_choice_callback(query, "cl:full-probe:-1")
+                require(not entry.event.is_set(), "negative choice resolved")
+                await adapter._handle_qbitlarr_choice_callback(query, f"cl:full-probe:{selected}")
+                require(entry.event.is_set() and entry.response == choices[selected],
+                        "complete choice resolved to wrong token")
+                await adapter._handle_qbitlarr_choice_callback(query, "cl:full-probe:0")
+                require(entry.response == choices[selected], "stale callback changed response")
+            return entry.response
+        finally:
+            clarify_gateway.clear_session("probe-session")
+            adapter._clarify_state.pop("full-probe", None)
+            adapter._qbitlarr_choice_clarifies.pop("full-probe", None)
+
+    with patch.object(guard, "get_session_env", side_effect=lambda key, default="": env.get(key, default)):
+        for selected in (4, 5):
+            guard._SESSION_STATES["full-probe"] = {
+                "failed": False, "guard_blocked": False, "user_id": "1",
+                "agent_clarify": {"choices": choices, "display_table": table},
+            }
+            arguments = clarify_arguments(schema, {"question": question, "choices": choices})
+            directive = guard._on_pre_tool_call("clarify", args=arguments, session_id="full-probe")
+            require(isinstance(directive, dict) and directive.get("action") == "modify",
+                    "fresh complete choices were not translated at the host boundary")
+            failures = []
+            def callback(text, offered, multi_select=False):
+                try:
+                    return asyncio.run(render_and_select(text, offered, selected))
+                except Exception as exc:
+                    failures.append(exc)
+                    raise
+            modified = directive["args"]
+            raw = INLINE_TOOL_EXECUTORS["clarify"](
+                SimpleNamespace(clarify_callback=callback), modified,
+                InlineToolContext(effective_task_id="full-probe"))
+            if failures:
+                raise failures[0]
+            payload = json.loads(raw)
+            response = payload["responses"][0] if "responses" in payload else payload
+            require(response["choices_offered"] is None
+                    and response["user_response"] == choices[selected],
+                    "native open-ended result lost the validated selected token")
+            guard._on_post_tool_call("clarify", result=raw, session_id="full-probe")
+            require("clarify_card" not in guard._SESSION_STATES["full-probe"],
+                    "inline post-tool hook did not retire the bridge")
+        for invalid in ("expired", "invalidated", "foreign-session", "wrong-question"):
+            guard._SESSION_STATES["full-probe"] = {
+                "failed": False, "guard_blocked": False, "user_id": "1",
+                "agent_clarify": {"choices": choices, "display_table": table},
+            }
+            arguments = clarify_arguments(schema, {"question": question, "choices": choices})
+            guard._on_pre_tool_call("clarify", args=arguments, session_id="full-probe")
+            state = guard._SESSION_STATES["full-probe"]
+            session = "probe-session"
+            sent_question = question
+            if invalid == "expired":
+                state["clarify_card"]["expires_at"] = 0
+            elif invalid == "invalidated":
+                state.pop("clarify_card")
+            elif invalid == "foreign-session":
+                session = "other-session"
+            else:
+                sent_question = "Different intro " + question
+            clarify_gateway.register("invalid-probe", session, sent_question, None)
+            adapter._send_message_with_thread_fallback.reset_mock()
+            result = asyncio.run(adapter.send_clarify("1", sent_question, None, "invalid-probe", session))
+            require(not result.success and adapter._send_message_with_thread_fallback.call_count == 0,
+                    "invalid complete-choice card was sent")
+            future = Future()
+            future.set_result(result)
+            with patch("gateway.run_turn_runner_clarify_delivery.logger"), \
+                 patch("gateway.run.logger"):
+                fallback = lambda: (_ for _ in ()).throw(CompatibilityError("invalid card used text fallback"))
+                _notice, answered = _clarify_send_then_wait(
+                    future, clarify_id="invalid-probe", session_key=session,
+                    clarify_mod=clarify_gateway, fallback=fallback)
+            require(not answered and clarify_gateway.get_pending_for_session(
+                    session, include_choice_prompts=True) is None,
+                    "invalid card remained answerable")
+        with patch.object(controls.TelegramAdapter, "send_clarify", new_callable=AsyncMock,
+                          return_value=SimpleNamespace(success=True)) as ordinary:
+            asyncio.run(adapter.send_clarify("1", "Enter a season number", None, "ordinary", "probe-session"))
+            require(ordinary.await_count == 1, "ordinary open-ended prompt was blocked")
+        guard._SESSION_STATES.pop("full-probe", None)
+
+    # A single verified release uses an unnumbered table and confirmation
+    # tokens, not a numeric release list. It must retain native two-choice UI.
+    confirmation = {"question": "Confirm release\n```text\nExample 1080p · 🧲 5\n```",
+                    "choices": ["✅", "🔎"]}
+    confirmation_args = clarify_arguments(schema, confirmation)
+    with patch.object(guard, "get_session_env", side_effect=lambda key, default="": env.get(key, default)):
+        guard._SESSION_STATES["full-probe"] = {
+            "failed": False, "guard_blocked": False, "user_id": "1",
+            "agent_clarify": {"choices": confirmation["choices"], "display_table": "Example 1080p · 🧲 5"},
+        }
+        require(guard._on_pre_tool_call("clarify", args=confirmation_args, session_id="full-probe") is None,
+                "single-release confirmation was incorrectly bridged")
+        offered_choices = []
+        def confirm_callback(text, offered, multi_select=False):
+            offered_choices.extend(offered)
+            with patch.object(controls.TelegramAdapter, "send_clarify", new_callable=AsyncMock,
+                              return_value=SimpleNamespace(success=True)) as native:
+                asyncio.run(adapter.send_clarify("1", text, offered, "confirmation", "probe-session"))
+                require(native.await_count == 1, "single-release confirmation lost native renderer")
+            return "✅"
+        raw = INLINE_TOOL_EXECUTORS["clarify"](
+            SimpleNamespace(clarify_callback=confirm_callback), confirmation_args,
+            InlineToolContext(effective_task_id="full-probe"))
+        from tools.clarify_tool import strip_recommended
+        require([strip_recommended(c) for c in offered_choices] == ["✅", "🔎"],
+                "single-release confirmation tokens changed")
+        payload = json.loads(raw)
+        response = payload["responses"][0] if "responses" in payload else payload
+        require(response["user_response"] == "✅", "single-release confirmation response changed")
+        guard._SESSION_STATES.pop("full-probe", None)
 
 
 def check_dispatch(clarify_tool, arguments, adapter):

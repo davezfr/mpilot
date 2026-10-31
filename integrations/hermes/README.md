@@ -17,6 +17,24 @@ including argument normalization, checks the guard's matching rules, captures
 plugin registration, and verifies custom button rendering and callback dispatch.
 It requires Hermes's existing dependencies, not pytest or a package installation.
 
+The probe includes a five-release card plus its complementary-search control.
+Hermes's generic clarify tool can cap choices before calling the Telegram adapter;
+a two-choice smoke test does not cover this boundary. The profile guard preserves
+the complete fresh, requester-bound MPilot card and translates the host request to
+an open-ended prompt. The adapter consumes that one-shot card and restores its
+exact choices in the pending gateway entry before rendering the buttons. The
+native tool result remains open-ended, with the selected MPilot token returned as
+`user_response`; inline clarify execution does not run ordinary result-transform
+hooks.
+
+This bridge depends on the installed host's inline clarify dispatcher and pending
+entry lock/fields. The probe exercises that dispatcher, fifth-item and
+complementary-search callbacks, typed selections, ownership, invalid indices,
+expired cards and generic open-ended prompts. A card without fresh authorization
+must be refused using the host's explicit declined-send disposition: an ordinary
+send failure can trigger an unvalidated plain-text retry. The probe checks the
+actual delivery disposition and verifies that this fallback is not invoked.
+
 Imports run with an empty temporary Hermes home, isolated environment, disabled
 bytecode writes, and outbound socket connections blocked. The live profile's
 configuration and pairing store are not loaded; Telegram sends are mocked. Only
