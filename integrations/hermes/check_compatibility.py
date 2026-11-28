@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 from concurrent.futures import Future
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -67,6 +68,22 @@ class Registration:
 
     def register_platform(self, *, name, **kwargs):
         self.platforms[name] = kwargs
+
+
+def gateway_callback(clarify_tool, single_callback):
+    """Use the installed gateway batch dispatcher, including its Telegram skip hint."""
+    if "question" in inspect.signature(clarify_tool).parameters:
+        return single_callback
+    from gateway.config import Platform
+    from gateway.run_turn_runner import TurnRunner
+
+    runner = SimpleNamespace(
+        _ctx=SimpleNamespace(source=SimpleNamespace(platform=Platform.TELEGRAM)),
+        _approval_owner=None,
+        _ask_clarify_question=lambda question, choices, multi_select, rearm=True:
+            (single_callback(question, choices, multi_select), True),
+    )
+    return lambda questions: TurnRunner._clarify_callback_sync(runner, questions)
 
 
 async def check_rendering(adapter, question):
@@ -144,6 +161,16 @@ def check_contracts(profile_home: Path):
     guard_registration = Registration()
     guard.register(guard_registration)
     require("telegram" in registration.platforms, "custom Telegram platform not registered")
+    from plugins.platforms.telegram.adapter import register as register_telegram
+    native_registration = Registration()
+    register_telegram(native_registration)
+    for field in ("env_overrides", "env_enable_credentials", "required_env",
+                  "allowed_users_env", "allow_all_env", "allow_bots_env",
+                  "group_allowed_chats_env", "allowlist_suppresses_pairing",
+                  "apply_yaml_config_fn"):
+        require(registration.platforms["telegram"].get(field)
+                == native_registration.platforms["telegram"].get(field),
+                f"custom Telegram registration lost native {field}")
     require("pre_tool_call" in guard_registration.hooks, "requester guard not registered")
     choices = ["1. Example A", "2. Example B"]
     table = "\n".join(choices)
@@ -254,7 +281,7 @@ def check_complete_choices(controls, guard, adapter, clarify_tool, schema):
                     raise
             modified = directive["args"]
             raw = INLINE_TOOL_EXECUTORS["clarify"](
-                SimpleNamespace(clarify_callback=callback), modified,
+                SimpleNamespace(clarify_callback=gateway_callback(clarify_tool, callback)), modified,
                 InlineToolContext(effective_task_id="full-probe"))
             if failures:
                 raise failures[0]
@@ -327,7 +354,7 @@ def check_complete_choices(controls, guard, adapter, clarify_tool, schema):
                 require(native.await_count == 1, "single-release confirmation lost native renderer")
             return "✅"
         raw = INLINE_TOOL_EXECUTORS["clarify"](
-            SimpleNamespace(clarify_callback=confirm_callback), confirmation_args,
+            SimpleNamespace(clarify_callback=gateway_callback(clarify_tool, confirm_callback)), confirmation_args,
             InlineToolContext(effective_task_id="full-probe"))
         from tools.clarify_tool import strip_recommended
         require([strip_recommended(c) for c in offered_choices] == ["✅", "🔎"],
@@ -352,10 +379,10 @@ def check_dispatch(clarify_tool, arguments, adapter):
         return offered[0]
 
     # Exercise host normalization (including presentation labels), not just raw arguments.
-    if "questions" in arguments:
+    if "questions" in arguments and "question" in inspect.signature(clarify_tool).parameters:
         clarify_tool(question="", callback=callback, **arguments)
     else:
-        clarify_tool(callback=callback, **arguments)
+        clarify_tool(callback=gateway_callback(clarify_tool, callback), **arguments)
     require(dispatched, "installed clarify tool did not dispatch the callback")
     if failures:
         raise failures[0]
@@ -373,15 +400,27 @@ def main(argv=None):
             require((profile / "plugins" / name / "__init__.py").is_file(), f"missing plugin: {name}")
         sys.dont_write_bytecode = True
         sys.path.insert(0, str(root))
+        # Activate the installed runtime before isolating data; otherwise importing
+        # gateway.run would provision a second PM environment inside the probe.
+        with patch.dict(os.environ, {"HERMES_HOME": str(profile), "HERMES_DISABLE_LAZY_INSTALLS": "1"}), \
+             patch("socket.socket.connect", side_effect=CompatibilityError("network attempted during bootstrap")), \
+             patch("socket.socket.connect_ex", side_effect=CompatibilityError("network attempted during bootstrap")), \
+             patch("subprocess.Popen", side_effect=CompatibilityError("subprocess attempted during bootstrap")), \
+             patch("os.execv", side_effect=CompatibilityError("relaunch attempted during bootstrap")):
+            import hermes_bootstrap  # noqa: F401
         with tempfile.TemporaryDirectory(prefix="qbot-compat-") as temporary:
             # Never read the live profile config, dotenv, or inherited credentials.
             environment = {"PATH": os.defpath, "HOME": temporary, "HERMES_HOME": temporary,
-                           "PYTHONDONTWRITEBYTECODE": "1", "MPILOT_HERMES_COMPAT_PROBE": "1"}
+                           "PYTHONDONTWRITEBYTECODE": "1", "MPILOT_HERMES_COMPAT_PROBE": "1",
+                           "HERMES_DISABLE_LAZY_INSTALLS": "1"}
             previous = Path.cwd()
             try:
                 os.chdir(temporary)
                 with patch.dict(os.environ, environment, clear=True), \
                      patch("socket.socket.connect", side_effect=CompatibilityError("network attempted")), \
+                     patch("socket.socket.connect_ex", side_effect=CompatibilityError("network attempted")), \
+                     patch("subprocess.Popen", side_effect=CompatibilityError("subprocess attempted")), \
+                     patch("os.execv", side_effect=CompatibilityError("relaunch attempted")), \
                      contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     check_contracts(profile)
             finally:

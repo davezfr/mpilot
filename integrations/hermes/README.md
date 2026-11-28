@@ -14,7 +14,9 @@ Run the offline probe using the installed Hermes Python environment:
 Both paths are explicit. The profile must contain `qbot-download-controls` and
 `qbot-requester-guard`. The probe uses the installed host's actual clarify tool,
 including argument normalization, checks the guard's matching rules, captures
-plugin registration, and verifies custom button rendering and callback dispatch.
+plugin registration (including native Telegram credential/allowlist metadata),
+and verifies custom button rendering and callback dispatch. Batch clarify calls
+pass through the installed gateway dispatcher, including its appended skip hint.
 It requires Hermes's existing dependencies, not pytest or a package installation.
 
 The probe includes a five-release card plus its complementary-search control.
@@ -35,8 +37,10 @@ must be refused using the host's explicit declined-send disposition: an ordinary
 send failure can trigger an unvalidated plain-text retry. The probe checks the
 actual delivery disposition and verifies that this fallback is not invoked.
 
-Imports run with an empty temporary Hermes home, isolated environment, disabled
-bytecode writes, and outbound socket connections blocked. The live profile's
+Bootstrap selects the installed dependencies before contract imports switch to
+an empty temporary Hermes home and isolated environment. Lazy dependency installs,
+subprocess launches, re-execution, bytecode writes, and outbound socket connections
+are disabled during the check. The live profile's
 configuration and pairing store are not loaded; Telegram sends are mocked. Only
 plugin source is loaded from the selected profile. A successful result is an
 offline compatibility check, not evidence that a live Telegram delivery works.
