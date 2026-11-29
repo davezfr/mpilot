@@ -74,16 +74,20 @@ def gateway_callback(clarify_tool, single_callback):
     """Use the installed gateway batch dispatcher, including its Telegram skip hint."""
     if "question" in inspect.signature(clarify_tool).parameters:
         return single_callback
-    from gateway.config import Platform
-    from gateway.run_turn_runner import TurnRunner
 
-    runner = SimpleNamespace(
-        _ctx=SimpleNamespace(source=SimpleNamespace(platform=Platform.TELEGRAM)),
-        _approval_owner=None,
-        _ask_clarify_question=lambda question, choices, multi_select, rearm=True:
-            (single_callback(question, choices, multi_select), True),
-    )
-    return lambda questions: TurnRunner._clarify_callback_sync(runner, questions)
+    def dispatch(questions):
+        from gateway.config import Platform
+        from gateway.run_turn_runner import TurnRunner
+
+        runner = SimpleNamespace(
+            _ctx=SimpleNamespace(source=SimpleNamespace(platform=Platform.TELEGRAM)),
+            _approval_owner=None,
+            _ask_clarify_question=lambda question, choices, multi_select, rearm=True:
+                (single_callback(question, choices, multi_select), True),
+        )
+        return TurnRunner._clarify_callback_sync(runner, questions)
+
+    return dispatch
 
 
 async def check_rendering(adapter, question):
