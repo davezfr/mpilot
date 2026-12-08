@@ -1,5 +1,37 @@
 # Hermes qbot compatibility
 
+### TV subscription guard
+
+Use the [TV subscription setup](../../docs/tv-subscriptions.md) to enable the
+Acquisition API and MCP tool for an authenticated private-chat principal.
+Copy [tv_subscription_guard.py](tv_subscription_guard.py) beside the private
+`qbot-requester-guard` plugin. Load the owner from the private profile
+environment and pass the same owner into the configured MPilot MCP process.
+
+Wire one `SubscriptionOffers` instance into the existing guard:
+
+1. In the private Telegram and BlueBubbles `pre_llm_call` hooks, call
+   `begin_turn(session_id, requester_id, turn_id)` for the owner on every
+   incoming private turn. Get the requester and event from authenticated Hermes
+   session context. Give the agent the same turn's `previous_query_id` for a
+   generic explicit follow-up.
+2. Before the existing platform-specific pre-tool checks, dispatch names in
+   `TOOL_NAMES` to `guard_tool_call`. Pass the current gateway event and
+   runtime platform, actor, user, session and turn. Leave the owner requester
+   empty for group chats or other callers so the guard blocks the call.
+3. In the platform result transforms, record the original result using
+   `record_result` with that same scope. Use `preserve_offer` when projecting
+   a search result. For BlueBubbles render `current_offer` after the ordinary
+   search result. Let Telegram complete any open picker before asking for a
+   fresh subscription message.
+
+Run the installed-host compatibility probe below against the integrated
+profile. Exercise both channels' trusted-event binding, result projection, a
+fresh explicit opt-in, unrelated replies, and an expired or other-owner offer
+with offline adapters before enabling the tool.
+
+### Installed-host compatibility probe
+
 Keep qbot customizations in the selected Hermes profile's `plugins/` directory.
 Hermes loads their `register(ctx)` entrypoints on startup. Updating the Hermes
 checkout does not require copying old core files back into it.

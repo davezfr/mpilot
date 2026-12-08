@@ -239,6 +239,21 @@ class AcquisitionApiClient:
             raise AcquisitionApiError("MPilot acquisition API returned an unexpected Prowlarr indexer response")
         return response
 
+    async def ensure_tv_subscription_rss(
+        self, *, imdb_id: str, release_title: str, requester_id: str,
+        phase: Literal["preflight", "activate"], feed_fingerprint: str,
+    ) -> dict[str, Any]:
+        response = await self._request("POST", "/tv-subscriptions/rss", json={
+            "imdb_id": imdb_id,
+            "release_title": release_title,
+            "requester_id": self._bound_requester_id(requester_id),
+            "phase": phase,
+            "feed_fingerprint": feed_fingerprint,
+        })
+        if not isinstance(response, dict):
+            raise AcquisitionApiError("MPilot acquisition API returned an unexpected TV subscription RSS response")
+        return response
+
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         import httpx
 

@@ -131,6 +131,9 @@ For subtitle-only use, point MPilot at an existing video or Plex item:
 
 Acquisition is the Prowlarr -> qBittorrent side of MPilot.
 
+See [Qbot TV subscriptions](docs/tv-subscriptions.md) to follow new episodes
+through EpisodeFeed and an existing qBittorrent RSS feed.
+
 1. Enable qBittorrent Web UI and note the URL, username, and password.
 2. Start or point MPilot at Prowlarr, then add the indexers you are allowed to
    use.

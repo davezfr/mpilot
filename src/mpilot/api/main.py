@@ -25,6 +25,7 @@ from mpilot.api.prowlarr import router as prowlarr_router
 from mpilot.api.query_snapshots import router as query_snapshots_router
 from mpilot.api.search import router as search_router
 from mpilot.api.tv_confirmation import router as tv_confirmation_router
+from mpilot.api.tv_subscriptions import router as tv_subscriptions_router
 from mpilot.api.tv_season_search import router as tv_season_search_router
 from mpilot.api.auth import ApiAuthConfigurationError, authenticate_api_key, requester_api_keys
 from mpilot.acquisition.config import Settings, get_settings
@@ -103,6 +104,7 @@ async def require_api_key(request: Request, call_next):
         return JSONResponse(status_code=500, content={"detail": str(exc)})
 
     if authenticated:
+        request.state.auth_has_api_key = True
         request.state.auth_is_admin = requester_id is None
         request.state.auth_requester_id = requester_id
     elif not has_configured_key and _env_truthy("MPILOT_ALLOW_UNAUTHENTICATED_LOOPBACK") and _is_loopback_request(request):
@@ -251,6 +253,7 @@ app.include_router(prowlarr_router)
 app.include_router(query_snapshots_router)
 app.include_router(complementary_search_router)
 app.include_router(tv_confirmation_router)
+app.include_router(tv_subscriptions_router)
 app.include_router(tv_season_search_router)
 
 

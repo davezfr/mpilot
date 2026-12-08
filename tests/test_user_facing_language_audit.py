@@ -30,6 +30,12 @@ ALLOWED_LOCALIZED_FUNCTIONS = {
 }
 
 
+# Recognize explicit request syntax independently of reply rendering.
+ALLOWED_REQUEST_PARSERS = {
+    "src/mpilot/mcp/tv_subscription.py": {"explicit_request"},
+}
+
+
 def _contains_han(value: str) -> bool:
     return any("\u3400" <= char <= "\u9fff" for char in value)
 
@@ -60,6 +66,8 @@ def test_chinese_runtime_literals_are_only_language_selected_or_legacy_input():
                 continue
             function_name = _nearest_function(node, parents)
             if function_name in ALLOWED_LOCALIZED_FUNCTIONS.get(relative, set()):
+                continue
+            if function_name in ALLOWED_REQUEST_PARSERS.get(relative, set()):
                 continue
             if relative == "src/mpilot/mcp/server.py" and "补充搜索" in node.value:
                 continue

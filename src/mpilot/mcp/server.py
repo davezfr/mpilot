@@ -25,6 +25,7 @@ from mpilot.mcp.resource_monitor import (
     _requester, monitorable_snapshot, offer_resource_watch, public_watch, register_movie_watch,
 )
 from mpilot.mcp.resource_watch_store import ResourceWatchStore, default_resource_watch_store_path
+from mpilot.mcp import tv_subscription
 from mpilot.runtime import mcp_server as runtime_tools
 from mpilot.subtitles import mcp_server as subtitle_tools
 
@@ -50,6 +51,14 @@ SERVER_INSTRUCTIONS = (
     "That tool returns action=choose_season, which continues with acquisition_search_tv_season after the user gives a season. "
     "Season-pack choices and first-three-episode fallback are separate from the movie workflow. "
     "The MCP adapter removes fixed-language message fallbacks when a semantic key is available."
+)
+
+_QBOT_TV_SUBSCRIPTION_INSTRUCTIONS = (
+    " When the user explicitly asks to subscribe to a TV series, use qbot_tv_subscription "
+    "with the original request and the authenticated requester. "
+    "A tv_subscription_offer is a separate opt-in for future episodes; present it without replacing "
+    "the current search. On an explicit reply such as 'subscribe to this show', use its query_id. "
+    "A generic yes, a title choice, or a request for a download does not authorize a subscription."
 )
 
 logger = logging.getLogger("mpilot-mcp")
@@ -104,7 +113,9 @@ async def media_request(
             completion_followup_message=followup_message,
             notification_language=notification_language,
         )
-    agent_payload = _prepare_agent_handle_payload(payload)
+    agent_payload = await tv_subscription.add_offer(
+        _prepare_agent_handle_payload(payload), payload, requester_id,
+    )
     if not subtitle_requested:
         return agent_payload
 
@@ -187,7 +198,8 @@ def create_mcp_server():
 
     mcp = FastMCP(
         SERVER_NAME,
-        instructions=SERVER_INSTRUCTIONS,
+        instructions=(SERVER_INSTRUCTIONS
+                      + (_QBOT_TV_SUBSCRIPTION_INSTRUCTIONS if tv_subscription.enabled() else "")),
         lifespan=_mcp_http_lifespan,
     )
     if acquisition_tools_enabled():
@@ -195,6 +207,8 @@ def create_mcp_server():
         _start_notifier_if_pending(notifier)
         _register_acquisition_tools(mcp, notifier)
         mcp.tool()(media_request)
+        if tv_subscription.enabled():
+            mcp.tool()(tv_subscription.qbot_tv_subscription)
     if subtitle_tools_enabled():
         _register_tools(
             mcp,
@@ -476,7 +490,9 @@ def _register_acquisition_tools(mcp: Any, notifier: DownloadCompletionNotifier) 
             completion_followup_message=completion_followup_message,
             notification_language=notification_language,
         )
-        return _prepare_agent_handle_payload(payload)
+        return await tv_subscription.add_offer(
+            _prepare_agent_handle_payload(payload), payload, user_id,
+        )
 
     @mcp.tool()
     async def acquisition_get_query_snapshot(query_id: str) -> dict[str, Any]:
