@@ -7,6 +7,7 @@ import os
 import re
 import time
 import uuid
+from copy import copy
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,6 +44,15 @@ def _owner() -> str:
     return os.getenv("MPILOT_TV_RSS_OWNER_REQUESTER_ID", "").strip()
 
 
+def _authorized_requester(requester_id: str | None, owner: str) -> bool:
+    if not owner or not requester_id:
+        return False
+    if requester_id == owner:
+        return True
+    imessage_owner = os.getenv("MPILOT_TV_RSS_IMESSAGE_OWNER_REQUESTER_ID", "").strip()
+    return requester_id == imessage_owner and bool(re.fullmatch(r"imessage:[0-9a-f]{32}", imessage_owner))
+
+
 def enabled() -> bool:
     return bool(_owner() and EpisodeFeedSubscription.from_env())
 
@@ -50,7 +60,7 @@ def enabled() -> bool:
 def explicit_request(message: str) -> str | None:
     """Return a title or an empty string for explicit acceptance of a fresh offer."""
     match = re.fullmatch(
-        r"(?:请(?:帮我)?\s*)?(?:订阅|訂閱)\s*(.*?)\s*"
+        r"(?:(?:请(?:帮我)?|我想|我要)\s*)?(?:订阅|訂閱)\s*(.*?)\s*"
         r"|(?:please\s+)?subscribe(?:\s+to)?(?:\s+(.*?))?\s*"
         r"|(?:abonne-moi|abonnez-moi|s'abonner)(?:\s+à)?(?:\s+(.*?))?\s*",
         message.strip().rstrip("。！!"), re.I,
@@ -67,7 +77,11 @@ def explicit_request(message: str) -> str | None:
         return link.group(1).casefold()
     # Acquisition normally accepts an IMDb ID embedded anywhere in a search.
     # A subscription command allows a complete ID/link or a literal title.
-    if (re.search(r"[?!？！;；]", title) or "://" in title
+    if (re.search(r"[?!？！;；]|的[话話]$|可不可以$|是否可以$|可以[吗嗎]$", title)
+            or re.search(r"(?:[\s，,》」”a-z0-9]|[这這]部[剧劇]?)(?:如果|除非|前提是)", title, re.I)
+            or re.search(r"\s+(?:only\s+if|if\s+(?:it|the)|unless|sauf\s+si|si\s+c['’]est|"
+                         r"à\s+condition\s+que)\s+", title, re.I)
+            or "://" in title
             or extract_imdb_id(title) or extract_external_movie_id(title)):
         return None
     return title
@@ -82,24 +96,31 @@ class SubscriptionStore(LockedJsonStore):
         payload["watches"].append(row)
         return row
 
+    @staticmethod
+    def _active(payload: dict, owner: str, imdb: str) -> bool:
+        return any(
+            (row["owner"], row["imdb_id"], row.get("status")) == (owner, imdb, "active")
+            for row in payload["watches"]
+        )
+
     def already_active(self, owner: str, imdb: str) -> bool:
         with self._store_lock():
-            return self._row(self._read(), owner, imdb).get("status") == "active"
+            return self._active(self._read(), owner, imdb)
 
-    def offer(self, owner: str, imdb: str, title: str, query_id: str) -> bool:
+    def offer(self, requester_id: str, imdb: str, title: str, query_id: str, *, owner: str) -> bool:
         with self._store_lock():
             payload = self._read()
-            row = self._row(payload, owner, imdb)
-            if row.get("status") == "active":
+            if self._active(payload, owner, imdb):
                 return False
+            row = self._row(payload, requester_id, imdb)
             row.update(title=title, offer_query_id=query_id, offer_expires=time.time() + _OFFER_TTL)
             self._write(payload)
         return True
 
-    def offered(self, owner: str, query_id: str) -> dict | None:
+    def offered(self, requester_id: str, query_id: str) -> dict | None:
         with self._store_lock():
             for row in self._read()["watches"]:
-                if (row["owner"] == owner and row.get("offer_query_id") == query_id
+                if (row["owner"] == requester_id and row.get("offer_query_id") == query_id
                         and row.get("offer_expires", 0) > time.time()):
                     return dict(row)
         return None
@@ -160,7 +181,8 @@ async def _ongoing(imdb: str) -> bool:
 
 async def add_offer(response: dict, resolved: dict, requester_id: str | None) -> dict:
     """Add an independent opt-in offer without changing the existing search action."""
-    if (not requester_id or requester_id != _owner() or not enabled()
+    owner = _owner()
+    if (not requester_id or not _authorized_requester(requester_id, owner) or not enabled()
             or resolved.get("action") != "confirm_tv"):
         return response
     identity = _identity(resolved, title_key="media_title")
@@ -170,9 +192,9 @@ async def add_offer(response: dict, resolved: dict, requester_id: str | None) ->
     imdb, title = identity
     store = _store()
     try:
-        if store.already_active(requester_id, imdb) or not await _ongoing(imdb):
+        if store.already_active(owner, imdb) or not await _ongoing(imdb):
             return response
-        if not store.offer(requester_id, imdb, title, query_id):
+        if not store.offer(requester_id, imdb, title, query_id, owner=owner):
             return response
     except OSError:
         return response
@@ -193,8 +215,8 @@ def _result(status: str, *, stage: str | None = None, imdb: str | None = None,
             **({"stage": stage} if stage else {})}
 
 
-async def _resolve(client: Any, title: str, owner: str) -> tuple[str, str] | dict:
-    payload = await client.handle(user_message=title, user_id=owner, mode="manual")
+async def _resolve(client: Any, title: str, requester_id: str) -> tuple[str, str] | dict:
+    payload = await client.handle(user_message=title, user_id=requester_id, mode="manual")
     if payload.get("action") == "choose_title":
         choices = []
         for row in payload.get("candidates") or []:
@@ -208,22 +230,22 @@ async def _resolve(client: Any, title: str, owner: str) -> tuple[str, str] | dic
         # fresh explicit subscription request naming the selected IMDb identity.
         if len(choices) != 1 or choices[0]["title"].casefold() != title.casefold():
             return {**_result("choose_title"), "candidates": choices}
-        payload = await client.handle(user_message=choices[0]["imdb_id"], user_id=owner, mode="manual")
+        payload = await client.handle(user_message=choices[0]["imdb_id"], user_id=requester_id, mode="manual")
     if payload.get("action") != "confirm_tv":
         return _result("tv_identity_required")
     return _identity(payload, title_key="media_title") or _result("tv_identity_required")
 
 
 async def _offered_identity(
-    client: Any, store: SubscriptionStore, query_id: str, owner: str,
+    client: Any, store: SubscriptionStore, query_id: str, requester_id: str,
 ) -> tuple[str, str] | None:
-    offered = store.offered(owner, query_id)
+    offered = store.offered(requester_id, query_id)
     if not offered:
         return None
     snapshot = await client.get_query_snapshot(query_id)
     request = snapshot.get("request") or {}
     identity = _identity(request, title_key="canonical_title")
-    if request.get("requester_id") == owner and identity and identity[0] == offered["imdb_id"]:
+    if request.get("requester_id") == requester_id and identity and identity[0] == offered["imdb_id"]:
         return identity
     return None
 
@@ -318,7 +340,7 @@ async def qbot_tv_subscription(user_message: str, requester_id: str, query_id: s
     stage is pending; a new explicit request rechecks both services.
     """
     owner = _owner()
-    if not owner or requester_id != owner:
+    if not _authorized_requester(requester_id, owner):
         return _result("not_authorized")
     title = explicit_request(user_message)
     if title is None:
@@ -328,12 +350,16 @@ async def qbot_tv_subscription(user_message: str, requester_id: str, query_id: s
         return _result("not_configured")
     client, store = get_acquisition_client(), _store()
     try:
-        if client._bound_requester_id(requester_id) != owner:
-            return _result("not_authorized")
+        bound_requester = client._bound_requester_id(requester_id)
+    except AcquisitionApiError:
+        return _result("not_authorized")
+    if bound_requester != requester_id:
+        return _result("not_authorized")
+    try:
         if title:
-            identity = await _resolve(client, title, owner)
+            identity = await _resolve(client, title, requester_id)
         elif query_id:
-            identity = await _offered_identity(client, store, query_id, owner)
+            identity = await _offered_identity(client, store, query_id, requester_id)
         else:
             identity = None
         if isinstance(identity, dict):
@@ -349,9 +375,14 @@ async def qbot_tv_subscription(user_message: str, requester_id: str, query_id: s
     progress = _Progress()
     result = None
     keep_claim = False
+    rss_client = client
+    if requester_id != owner and client.requester_id:
+        # Keep the query client bound to the conversation and the RSS client bound to the service account.
+        rss_client = copy(client)
+        rss_client.requester_id = owner
     try:
         async with asyncio.timeout(_OPERATION_TIMEOUT):
-            result = await _apply(client, provider, owner, imdb, title, progress)
+            result = await _apply(rss_client, provider, owner, imdb, title, progress)
     except TimeoutError:
         keep_claim = True
     except asyncio.CancelledError:

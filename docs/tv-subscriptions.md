@@ -20,6 +20,12 @@ new single episodes to the configured MPilot TV directory.
   `MPILOT_TV_RSS_OWNER_REQUESTER_ID` to the same authenticated private-chat
   principal. Use the existing Acquisition API key and qBittorrent connection.
   The RSS route requires an API key and the configured owner principal.
+- To use the same subscription account from the owner's routed iMessage chat,
+  set `MPILOT_TV_RSS_IMESSAGE_OWNER_REQUESTER_ID` to that chat's authenticated
+  `imessage:<hash>` requester in the private Qbot profile and pass it into the
+  MCP process. The host guard must check this value for iMessage. The original
+  requester still owns the query and consent. The RSS operation uses the
+  existing Acquisition API owner and needs no NAS configuration change.
 - On the Qbot MCP host, set `MPILOT_EPISODEFEED_OPENCLI_PROFILE` to the OpenCLI 2
   Chrome profile where the owner has signed in to EpisodeFeed. The optional
   `MPILOT_EPISODEFEED_OPENCLI_BIN` selects its executable if the Hermes
