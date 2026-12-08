@@ -62,13 +62,11 @@ _PAGE = r"""
     if (all(document, 'input[type="password"]').length) return result('login_required');
 
     if (action === 'feed') {
-        if (location.pathname !== '/my-feed' || !headings.some(node => text(node) === 'My Feed')) {
+        if (location.pathname !== '/my-feed' ||
+            !['My Feed', 'Your feeds'].every(name => headings.some(node => text(node) === name))) {
             return result('unavailable');
         }
-        const regions = all(document, 'section, [role="region"]')
-            .filter(section => accessibleName(section) === 'Your feeds');
-        if (regions.length !== 1) return result('unavailable');
-        const fields = all(regions[0], 'input').filter(input => accessibleName(input) === 'RSS feed');
+        const fields = all(document, 'input[readonly]').filter(input => accessibleName(input) === 'RSS feed');
         if (fields.length !== 1) return result('unavailable');
         const value = fields[0].value;
         let feed;
@@ -329,7 +327,8 @@ class _Browser:
         if self._targets():
             raise _BrowserError()
         self.open_attempted = True
-        created = self._command("tab", "new", "about:blank")
+        # OpenCLI only accepts HTTP(S) URLs when creating a tab.
+        created = self._command("tab", "new", f"{_ORIGIN}/")
         if not isinstance(created, dict) or not isinstance(created.get("page"), str) or not created["page"]:
             raise _BrowserError()
         self.target = created["page"]

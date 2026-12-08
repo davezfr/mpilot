@@ -43,11 +43,11 @@ class OpenCLI:
         match command:
             case ["tab", "list"]:
                 value = [{"page": target} for target in self.targets]
-            case ["tab", "new", "about:blank"]:
+            case ["tab", "new", "https://episodefeed.com/"]:
                 self.targets.add("owned-tab")
                 if self.lose_create_result:
                     raise subprocess.TimeoutExpired("opencli", 25)
-                value = {"page": "owned-tab", "url": "about:blank"}
+                value = {"page": "owned-tab", "url": "https://episodefeed.com/"}
             case ["tab", "close", "owned-tab"]:
                 if self.close_actually_closes:
                     self.targets.remove("owned-tab")
