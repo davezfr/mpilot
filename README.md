@@ -233,11 +233,19 @@ integrations.
 
 ```sh
 MPILOT_SUBTITLE_BACKEND=codex-cli
-MPILOT_SUBTITLE_MODEL=gpt-5.4-mini
+MPILOT_SUBTITLE_MODEL=route:luna-latest
 MPILOT_SUBTITLE_SOURCE_LANGUAGE=en
 MPILOT_SUBTITLE_TARGET_LANGUAGE=zh
 MPILOT_SUBTITLE_OUTPUT_MODE=bilingual-ass
 ```
+
+Codex subtitle jobs resolve `route:luna-latest` using
+`~/.local/share/model-routing/routes.json` or `MPILOT_SUBTITLE_MODEL_ROUTES_FILE`.
+Provide a JSON object mapping `luna-latest` to a `provider` of `codex-cli` and
+the current concrete `model` ID. New Plex and video jobs store that ID.
+Recovery resolves missing models, saved aliases and the retired Codex Mini
+model. Other pinned models stay fixed. Missing or invalid routes stop the
+request. For OpenAI-compatible endpoints set a model supported by that backend.
 
 Optional Plex lookup:
 
@@ -308,7 +316,7 @@ For subtitle-only MCP:
   "env": {
     "MPILOT_ENABLE_SUBTITLE_TOOLS": "true",
     "MPILOT_SUBTITLE_BACKEND": "codex-cli",
-    "MPILOT_SUBTITLE_MODEL": "gpt-5.4-mini"
+    "MPILOT_SUBTITLE_MODEL": "route:luna-latest"
   }
 }
 ```

@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
 from .env import load_project_dotenv
+from .model_routes import configured_model, resolve_model_route as _resolve_model_route
 from .jobs import JobNeedsConfirmation, JobStore, JobStoreError, default_job_store_dir, run_job
 from .local_resolver import local_search_by_title
 from .planner import build_subtitle_plan
@@ -105,7 +106,7 @@ def add_common_options(
         help="Target/primary language label or code, e.g. zh, French.",
     )
     parser.add_argument("--backend", choices=["fake", "codex-cli", "openai-compatible"], default=_env_first("BABELARR_BACKEND", "SUBTRANS_BACKEND", default="codex-cli"))
-    parser.add_argument("--model", default=_env_first("BABELARR_MODEL", "SUBTRANS_MODEL", default="gpt-5.4-mini"))
+    parser.add_argument("--model", default=configured_model())
     parser.add_argument("--output-mode", choices=["single-srt", "bilingual-ass"], default=default_output_mode)
     if include_output:
         parser.add_argument("--output", type=Path, help="Output sidecar path. Defaults to Plex-compatible naming.")
@@ -659,7 +660,7 @@ def add_translate_plex_job_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--source-language", default=_env_first("BABELARR_SOURCE_LANGUAGE", "SUBTRANS_SOURCE_LANGUAGE", default="en"))
     parser.add_argument("--target-language", default=_env_first("BABELARR_TARGET_LANGUAGE", "SUBTRANS_TARGET_LANGUAGE", default="zh"))
     parser.add_argument("--backend", choices=["fake", "codex-cli", "openai-compatible"], default=_env_first("BABELARR_BACKEND", "SUBTRANS_BACKEND", default="codex-cli"))
-    parser.add_argument("--model", default=_env_first("BABELARR_MODEL", "SUBTRANS_MODEL", default="gpt-5.4-mini"))
+    parser.add_argument("--model", default=configured_model())
     parser.add_argument("--output-mode", choices=["single-srt", "bilingual-ass"], default=_env_first("BABELARR_OUTPUT_MODE", "SUBTRANS_OUTPUT_MODE", default="bilingual-ass"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--force", action="store_true")
@@ -704,7 +705,7 @@ def add_translate_video_job_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--source-language", default=_env_first("BABELARR_SOURCE_LANGUAGE", "SUBTRANS_SOURCE_LANGUAGE", default="en"))
     parser.add_argument("--target-language", default=_env_first("BABELARR_TARGET_LANGUAGE", "SUBTRANS_TARGET_LANGUAGE", default="zh"))
     parser.add_argument("--backend", choices=["fake", "codex-cli", "openai-compatible"], default=_env_first("BABELARR_BACKEND", "SUBTRANS_BACKEND", default="codex-cli"))
-    parser.add_argument("--model", default=_env_first("BABELARR_MODEL", "SUBTRANS_MODEL", default="gpt-5.4-mini"))
+    parser.add_argument("--model", default=configured_model())
     parser.add_argument("--output-mode", choices=["single-srt", "bilingual-ass"], default=_env_first("BABELARR_OUTPUT_MODE", "SUBTRANS_OUTPUT_MODE", default="bilingual-ass"))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--force", action="store_true")
@@ -1630,7 +1631,7 @@ def job_request_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             "target_language": args.target_language,
             "output_mode": args.output_mode,
             "backend": args.backend,
-            "model": args.model,
+            "model": _resolve_model_route(args.model, args.backend),
             "assume_unlabeled_stream_language": args.assume_unlabeled_stream_language,
         },
         "render": {
@@ -1713,7 +1714,7 @@ def translate_plex_args_from_job(job: Dict[str, Any], runtime_args: argparse.Nam
         target_language=translation.get("target_language", "zh"),
         output_mode=translation.get("output_mode", "bilingual-ass"),
         backend=translation.get("backend", "codex-cli"),
-        model=translation.get("model", "gpt-5.4-mini"),
+        model=_resolve_model_route(translation.get("model"), translation.get("backend", "codex-cli")),
         assume_unlabeled_stream_language=bool(translation.get("assume_unlabeled_stream_language", False)),
         output=_optional_path(output.get("output")),
         force=bool(output.get("force", False)),
@@ -1772,7 +1773,7 @@ def video_job_request_from_args(args: argparse.Namespace) -> Dict[str, Any]:
             "target_language": args.target_language,
             "output_mode": args.output_mode,
             "backend": args.backend,
-            "model": args.model,
+            "model": _resolve_model_route(args.model, args.backend),
             "assume_unlabeled_stream_language": args.assume_unlabeled_stream_language,
         },
         "render": {
@@ -1844,7 +1845,7 @@ def translate_video_args_from_job(job: Dict[str, Any], runtime_args: argparse.Na
         target_language=translation.get("target_language", "zh"),
         output_mode=translation.get("output_mode", "bilingual-ass"),
         backend=translation.get("backend", "codex-cli"),
-        model=translation.get("model", "gpt-5.4-mini"),
+        model=_resolve_model_route(translation.get("model"), translation.get("backend", "codex-cli")),
         assume_unlabeled_stream_language=bool(translation.get("assume_unlabeled_stream_language", False)),
         output=_optional_path(output.get("output")),
         force=bool(output.get("force", False)),
@@ -1932,6 +1933,8 @@ def cli_error_summary(error: BaseException, command: Optional[str] = None) -> Di
 
 
 def summary_from_args(args: argparse.Namespace) -> Dict[str, Any]:
+    if args.command not in {"job-create", "job-create-video"} and isinstance(getattr(args, "model", None), str):
+        args.model = _resolve_model_route(args.model, getattr(args, "backend", None))
     if args.command == "translate-srt":
         return translate_srt_file(args.input, options_from_args(args))
     if args.command == "translate-video":

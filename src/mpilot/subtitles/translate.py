@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+from .model_routes import resolve_model_route
 from .srt import Cue, with_replacement_text
 
 
@@ -31,7 +32,7 @@ class TranslationOptions:
     source_language: str
     target_language: str
     backend: str = "codex-cli"
-    model: str = "gpt-5.4-mini"
+    model: str = ""
     max_retries: int = 3
     temperature: float = 0
     openai_base_url: str = "http://127.0.0.1:11434/v1"
@@ -41,6 +42,9 @@ class TranslationOptions:
     work_dir: Optional[Path] = None
     keep_work_dir: bool = False
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "model", resolve_model_route(self.model, self.backend))
 
 
 @dataclass(frozen=True)
