@@ -13,6 +13,7 @@ from .normalize import normalize_to_srt
 from .plex import plex_sidecar_path, subtitle_output_path
 from .plex_resolver import PlexResolvedMedia
 from .source import AcquisitionResult, AcquisitionStatus, RemoteSubtitleCommandRunner, acquire_source_subtitle, resolve_video_file_path
+from .model_routes import resolve_model_route
 from .srt import Cue, format_srt, read_srt
 from .text import flatten_subtitle_lines
 from .translate import TranslationOptions, translate_cues
@@ -28,7 +29,7 @@ class WorkflowOptions:
     target_language: str
     output_mode: str = "single-srt"
     backend: str = "codex-cli"
-    model: str = "gpt-5.4-mini"
+    model: str = ""
     output: Optional[Path] = None
     force: bool = False
     work_dir: Optional[Path] = None
@@ -44,6 +45,9 @@ class WorkflowOptions:
     plex_refresher: Optional[PlexRefreshHandler] = None
     assume_unlabeled_stream_language: bool = False
     progress_callback: Optional[ProgressCallback] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "model", resolve_model_route(self.model, self.backend))
 
 
 @dataclass(frozen=True)
